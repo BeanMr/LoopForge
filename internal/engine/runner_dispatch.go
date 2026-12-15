@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -14,6 +15,12 @@ import (
 	"agentflow/internal/gitwork"
 	"agentflow/internal/preview"
 	"agentflow/internal/runtime"
+)
+
+var (
+	activeWriterRetryBackoffs    = []time.Duration{5 * time.Second, 15 * time.Second, 30 * time.Second}
+	activeRunnerTaskSettleWait   = 45 * time.Second
+	activeRunnerTaskPollInterval = time.Second
 )
 
 // CLI Runner dispatch (cli-connect.md). A role (AgentDefinition) bound to a
@@ -325,20 +332,64 @@ func (e *Engine) dispatchRunnerTask(ctx context.Context, runnerID string, run do
 	if err := validateRunnerArtifactPayload(run, task); err != nil {
 		return "", err
 	}
-	if err := e.repo.PutRunnerTask(task); err != nil {
-		return "", err
-	}
-	e.notifyRunnerDispatch(ex.Kind)
-	if sink != nil {
-		sink(domain.TelemetryEvent{
-			Category: "sandbox", Name: "runner.dispatch", Phase: "start",
-			Message:    fmt.Sprintf("任务下发到执行机器 %s（provider=%s task=%s）", runnerID, ex.Kind, task.ID),
-			Attributes: map[string]any{"provider": ex.Kind, "runnerId": runnerID, "taskId": task.ID},
-		})
-	}
-	final, err := e.awaitRunnerTask(ctx, task.ID, sink)
-	if err != nil {
-		return "", err
+	var final domain.RunnerTask
+	for writerAttempt := 0; ; writerAttempt++ {
+		if writerAttempt > 0 {
+			task.ID = fmt.Sprintf("rt-%d-%s", time.Now().UnixNano(), safeRunnerPath(node.ID))
+		}
+		reattach, err := e.reconcileActiveNodeRunnerTasks(ctx, run, task, options, sink)
+		if err != nil {
+			return "", err
+		}
+		if reattach != nil {
+			if sink != nil {
+				sink(domain.TelemetryEvent{
+					Category: "sandbox", Name: "runner.reattach", Phase: "start",
+					Message:    fmt.Sprintf("接管执行机器 %s 上仍在运行的旧任务（provider=%s task=%s）", firstNonEmptyString(reattach.RunnerID, reattach.LeaseOwner, runnerID), reattach.Provider, reattach.ID),
+					Attributes: map[string]any{"provider": reattach.Provider, "runnerId": firstNonEmptyString(reattach.RunnerID, reattach.LeaseOwner, runnerID), "taskId": reattach.ID},
+				})
+			}
+			final, err = e.awaitRunnerTask(ctx, reattach.ID, sink)
+			if err != nil {
+				return "", err
+			}
+			aliasReattachedGateResult(final.Outputs, *reattach, options.GateResultPath)
+		} else {
+			if err := e.repo.PutRunnerTask(task); err != nil {
+				return "", err
+			}
+			e.notifyRunnerDispatch(ex.Kind)
+			if sink != nil {
+				sink(domain.TelemetryEvent{
+					Category: "sandbox", Name: "runner.dispatch", Phase: "start",
+					Message:    fmt.Sprintf("任务下发到执行机器 %s（provider=%s task=%s）", runnerID, ex.Kind, task.ID),
+					Attributes: map[string]any{"provider": ex.Kind, "runnerId": runnerID, "taskId": task.ID},
+				})
+			}
+			final, err = e.awaitRunnerTask(ctx, task.ID, sink)
+			if err != nil {
+				return "", err
+			}
+		}
+		if final.Status == domain.RunnerTaskFailed && isActiveWriterConflict(final.Error) && writerAttempt < len(activeWriterRetryBackoffs) {
+			delay := activeWriterRetryBackoffs[writerAttempt]
+			if sink != nil {
+				sink(domain.TelemetryEvent{
+					Category: "sandbox", Name: "runner.writer_backoff", Phase: "progress", Level: "warn",
+					Message:    fmt.Sprintf("检测到会话写锁仍被旧任务占用，等待 %s 后重试（第 %d/%d 次）", delay, writerAttempt+1, len(activeWriterRetryBackoffs)),
+					Attributes: map[string]any{"taskId": final.ID, "retry": writerAttempt + 1, "delayMs": delay.Milliseconds()},
+				})
+			}
+			timer := time.NewTimer(delay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
+		break
 	}
 	if reported != nil {
 		reported.absorb(final.Outputs)
@@ -395,6 +446,189 @@ func runnerNodeError(outputs *domain.RunnerTaskOutputs, message string) error {
 	// workflow persists the node outcome.
 	legacy := domain.NodeRun{Status: "waiting_approval", Error: message}
 	return domain.WithRunRecovery(err, legacy.EffectiveRecoveryState())
+}
+
+func isActiveWriterConflict(message string) bool {
+	return strings.Contains(strings.ToLower(strings.TrimSpace(message)), "already has an active writer")
+}
+
+func isTerminalRunnerTaskStatus(status string) bool {
+	switch status {
+	case domain.RunnerTaskSuccess, domain.RunnerTaskFailed, domain.RunnerTaskCanceled:
+		return true
+	default:
+		return false
+	}
+}
+
+func isAgentRunnerTaskForNode(task domain.RunnerTask, nodeID string) bool {
+	return strings.TrimSpace(task.NodeID) == strings.TrimSpace(nodeID) &&
+		strings.TrimSpace(task.Action) == "" &&
+		strings.TrimSpace(task.Command) == ""
+}
+
+func canReattachActiveRunnerTask(run domain.Run, existing, desired domain.RunnerTask, options runtime.InvocationOptions) bool {
+	if !isAgentRunnerTaskForNode(existing, desired.NodeID) || isTerminalRunnerTaskStatus(existing.Status) {
+		return false
+	}
+	if strings.TrimSpace(existing.DesiredState) == domain.RunnerTaskDesiredCancel {
+		return false
+	}
+	if strings.TrimSpace(existing.Provider) != strings.TrimSpace(desired.Provider) {
+		return false
+	}
+	if strings.TrimSpace(existing.Workspace) != strings.TrimSpace(desired.Workspace) {
+		return false
+	}
+	desiredRunner := strings.TrimSpace(desired.RunnerID)
+	existingRunner := strings.TrimSpace(existing.RunnerID)
+	if existingRunner != "" && desiredRunner != "" && existingRunner != desiredRunner {
+		return false
+	}
+	if existingRunner == "" && desiredRunner != "" && strings.TrimSpace(existing.LeaseOwner) != "" && strings.TrimSpace(existing.LeaseOwner) != desiredRunner {
+		return false
+	}
+	if existing.Invocation != nil && desired.Invocation != nil {
+		if strings.TrimSpace(existing.Invocation.Executor.Model) != strings.TrimSpace(desired.Invocation.Executor.Model) {
+			return false
+		}
+	}
+	samePrompt := strings.TrimSpace(existing.Prompt) == strings.TrimSpace(desired.Prompt)
+	if nr := run.Nodes[desired.NodeID]; nr != nil && strings.TrimSpace(nr.Feedback) != "" && !samePrompt {
+		return false
+	}
+	if samePrompt {
+		return true
+	}
+	resumeSID := strings.TrimSpace(options.ResumeSessionID)
+	if resumeSID == "" {
+		return false
+	}
+	if existing.Invocation != nil {
+		if prevResume := strings.TrimSpace(existing.Invocation.ResumeSessionID); prevResume != "" && prevResume != resumeSID {
+			return false
+		}
+	}
+	return true
+}
+
+func (e *Engine) reconcileActiveNodeRunnerTasks(ctx context.Context, run domain.Run, desired domain.RunnerTask, options runtime.InvocationOptions, sink runtime.EventSink) (*domain.RunnerTask, error) {
+	if e == nil || e.repo == nil {
+		return nil, nil
+	}
+	active, err := e.repo.ActiveRunnerTasksForRun(run.ID)
+	if err != nil || len(active) == 0 {
+		return nil, err
+	}
+	var matching []domain.RunnerTask
+	for _, task := range active {
+		if isAgentRunnerTaskForNode(task, desired.NodeID) {
+			matching = append(matching, task)
+		}
+	}
+	if len(matching) == 0 {
+		return nil, nil
+	}
+	sort.Slice(matching, func(i, j int) bool {
+		return matching[i].CreatedAt.After(matching[j].CreatedAt)
+	})
+	var reattach *domain.RunnerTask
+	var toCancel []domain.RunnerTask
+	for i := range matching {
+		candidate := matching[i]
+		if reattach == nil && canReattachActiveRunnerTask(run, candidate, desired, options) {
+			copied := candidate
+			reattach = &copied
+			continue
+		}
+		toCancel = append(toCancel, candidate)
+	}
+	for _, stale := range toCancel {
+		if err := e.cancelAndWaitRunnerTask(ctx, stale, sink); err != nil {
+			return nil, err
+		}
+	}
+	return reattach, nil
+}
+
+func (e *Engine) cancelAndWaitRunnerTask(ctx context.Context, task domain.RunnerTask, sink runtime.EventSink) error {
+	now := time.Now().UTC()
+	if err := e.repo.CancelRunnerTask(task.ID, now); err != nil {
+		return err
+	}
+	e.NotifyRunnerTaskChanged(task.ID)
+	if updated, ok := e.repo.RunnerTask(task.ID); ok {
+		e.notifyRunnerControl(firstNonEmptyString(updated.LeaseOwner, updated.RunnerID), updated.ID, firstNonEmptyString(updated.DesiredState, domain.RunnerTaskDesiredCancel))
+		if isTerminalRunnerTaskStatus(updated.Status) {
+			return nil
+		}
+	}
+	if sink != nil {
+		sink(domain.TelemetryEvent{
+			Category: "sandbox", Name: "runner.wait_previous", Phase: "progress", Level: "warn",
+			Message:    fmt.Sprintf("正在等待旧执行任务释放会话锁（task=%s）", task.ID),
+			Attributes: map[string]any{"taskId": task.ID},
+		})
+	}
+	deadline := time.Now().Add(activeRunnerTaskSettleWait)
+	for {
+		current, ok := e.repo.RunnerTask(task.ID)
+		if !ok || isTerminalRunnerTaskStatus(current.Status) {
+			return nil
+		}
+		if current.LeaseUntil != nil && !current.LeaseUntil.After(time.Now().UTC()) {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return nil
+		}
+		changed, unsubscribe := e.subscribeRunnerTask(task.ID)
+		current, ok = e.repo.RunnerTask(task.ID)
+		if !ok || isTerminalRunnerTaskStatus(current.Status) {
+			unsubscribe()
+			return nil
+		}
+		wait := activeRunnerTaskPollInterval
+		if rem := time.Until(deadline); rem < wait {
+			wait = max(time.Millisecond, rem)
+		}
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			unsubscribe()
+			return ctx.Err()
+		case <-changed:
+		case <-timer.C:
+		}
+		timer.Stop()
+		unsubscribe()
+	}
+}
+
+func aliasReattachedGateResult(outputs *domain.RunnerTaskOutputs, oldTask domain.RunnerTask, desiredGatePath string) {
+	if outputs == nil || oldTask.Invocation == nil {
+		return
+	}
+	oldPath := strings.TrimSpace(oldTask.Invocation.GateResultPath)
+	newPath := strings.TrimSpace(desiredGatePath)
+	if oldPath == "" || newPath == "" || oldPath == newPath {
+		return
+	}
+	content, ok := outputs.Files[oldPath]
+	if !ok {
+		return
+	}
+	if _, exists := outputs.Files[newPath]; exists {
+		return
+	}
+	outputs.Files[newPath] = content
+	for _, rel := range outputs.FreshOutputFiles {
+		if rel == oldPath {
+			outputs.FreshOutputFiles = append(outputs.FreshOutputFiles, newPath)
+			break
+		}
+	}
 }
 
 // resolveRunnerResumeSessionID picks the CLI session a runner-side invocation
