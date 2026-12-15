@@ -338,6 +338,9 @@ func (h *assistantHandlers) executeAssistantTask(ctx context.Context, user domai
 		ctx = context.WithValue(ctx, scheduledUsageReportKey{}, scheduledUsageReport{GenerationID: g.ID, Report: policy.ReportUsage})
 	}
 	h.executeGeneration(ctx, req, g, domainUserToAuth(user))
+	if origin.Source == domain.AssistantSourceScheduled && policy.Continue == "" {
+		h.releaseScheduledConversationWorkspaces(user.ID, sessionID)
+	}
 	if policy.KeepHistory {
 		// Schedule jobs keep every run's conversation for their execution
 		// records; the session janitor trims old ones.
@@ -351,6 +354,31 @@ func (h *assistantHandlers) executeAssistantTask(ctx context.Context, user domai
 		return fail("使用个人 API Key 执行失败。" + err.Error())
 	}
 	return err
+}
+
+// releaseScheduledConversationWorkspaces marks workspaces created by a
+// non-fixed scheduled execution as released and triggers immediate reclamation
+// once the turn completes, keeping the conversation record and transcript
+// intact while freeing idle sandbox containers right away.
+func (h *assistantHandlers) releaseScheduledConversationWorkspaces(userID int64, sessionID string) {
+	if h == nil || h.repo == nil || h.engine == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	conv, ok := h.repo.AssistantSession(userID, sessionID)
+	if !ok {
+		return
+	}
+	for _, runID := range ownWorkspaceRunIDs(conv) {
+		run, ok := h.repo.RunState(runID)
+		if !ok || !run.IsWorkspace() {
+			continue
+		}
+		if err := h.engine.ReleaseConversationWorkspace(runID); err != nil {
+			log.Printf("release scheduled workspace session=%s run=%s: %v", sessionID, runID, err)
+			continue
+		}
+		go h.engine.ReleaseWorkspace(runID)
+	}
 }
 
 // readScheduledTurn reports the finished turn back onto the task. The reply

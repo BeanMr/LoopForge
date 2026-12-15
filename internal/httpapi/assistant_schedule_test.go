@@ -241,3 +241,77 @@ printf '{"type":"result","result":"%s","usage":{"input_tokens":%s,"output_tokens
 		t.Fatalf("earlier usage changed: %+v", first)
 	}
 }
+
+func TestScheduledAssistantReleasesNonFixedWorkspaces(t *testing.T) {
+	for _, fixed := range []bool{false, true} {
+		name := "per_execution"
+		if fixed {
+			name = "fixed_session"
+		}
+		t.Run(name, func(t *testing.T) {
+			h, user := workbenchFixture(t)
+			h.engine = engine.New(h.repo, runtime.NewManager(filepath.Join(t.TempDir(), "workspaces")))
+			wsID := "ws-sched-" + name
+			now := time.Now().UTC()
+			if err := h.repo.PutRun(domain.Run{
+				ID:        wsID,
+				Kind:      domain.RunKindWorkspace,
+				Status:    "waiting",
+				CreatedAt: now,
+				UpdatedAt: now,
+				ExecutionContext: domain.TelemetryContext{
+					ProjectID:         "workbench",
+					ResponsibleUserID: user.ID,
+				},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			var pinnedID string
+			if fixed {
+				pinnedID = "fixed-sched-session"
+				if err := h.repo.PutAssistantSession(user.ID, domain.AssistantSession{
+					ID:                 pinnedID,
+					ProjectID:          "workbench",
+					Source:             domain.AssistantSourceScheduled,
+					TaskID:             "job-ws-reclaim",
+					WorkspaceRunID:     wsID,
+					OwnWorkspaceRunIDs: []string{wsID},
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			h.generate = func(ctx context.Context, _ string, _ domain.User) (string, error) {
+				if !fixed {
+					list := h.repo.ListAssistantSessionsByTask(domain.AssistantSourceScheduled, "job-ws-reclaim")
+					if len(list) != 1 {
+						t.Fatalf("expected 1 scheduled session, got %d", len(list))
+					}
+					if err := h.repo.SetAssistantSessionWorkspaceRun(user.ID, list[0].ID, "workbench", wsID, true); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return "巡检完成，无变更。", nil
+			}
+			task := assistantTask{ID: "job-ws-reclaim", ProjectID: "workbench", Name: "巡检", Prompt: "check"}
+			ctx := withAssistantSessionOrigin(context.Background(), domain.AssistantSourceScheduled, "job-ws-reclaim")
+			ctx = withScheduledSessionPolicy(ctx, scheduledSessionPolicy{Continue: pinnedID, KeepHistory: true})
+			if err := h.executeAssistantTask(ctx, user, &task); err != nil {
+				t.Fatalf("executeAssistantTask: %v", err)
+			}
+			// Session transcript must remain preserved in both modes.
+			if _, ok := h.repo.AssistantSession(user.ID, task.SessionID); !ok {
+				t.Fatalf("scheduled session %s was deleted", task.SessionID)
+			}
+			meta, ok := h.engine.ConversationWorkspaceStatus(wsID)
+			if fixed {
+				if ok && meta.Released() {
+					t.Fatalf("fixed scheduled session must not release its workspace: %+v", meta)
+				}
+			} else {
+				if !ok || !meta.Released() {
+					t.Fatalf("non-fixed scheduled session workspace was not released: ok=%v meta=%+v", ok, meta)
+				}
+			}
+		})
+	}
+}
