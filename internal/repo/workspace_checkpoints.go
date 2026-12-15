@@ -83,7 +83,7 @@ func (r *RunsRepo) BeginWorkspaceUse(runID string, now time.Time) (string, error
 // publish and finish by token CAS, so it cannot affect the new use.
 func (r *RunsRepo) BeginWorkspaceUsePreemptingSave(runID string, now time.Time) (string, string, error) {
 	var previous string
-	token, err := r.beginWorkspaceLease(runID, now, true, false, false, &previous)
+	token, err := r.beginWorkspaceLease(runID, now, true, false, false, false, &previous)
 	return token, previous, err
 }
 
@@ -91,7 +91,7 @@ func (r *RunsRepo) BeginWorkspaceUsePreemptingSave(runID string, now time.Time) 
 // already admitted to execute there. Other foreground use waits for that LOOP.
 func (r *RunsRepo) BeginSOPWorkspacePreparation(runID string, now time.Time) (string, string, error) {
 	var previous string
-	token, err := r.beginWorkspaceLease(runID, now, true, false, true, &previous)
+	token, err := r.beginWorkspaceLease(runID, now, true, false, true, false, &previous)
 	return token, previous, err
 }
 
@@ -120,9 +120,17 @@ func (r *RunsRepo) HandoffWorkspaceUseToSave(runID, token string, now time.Time)
 	return saveToken, err
 }
 func (r *RunsRepo) BeginWorkspaceCheckpointSave(runID string, now time.Time) (string, error) {
-	return r.beginWorkspaceLease(runID, now, false, false, false)
+	return r.beginWorkspaceLease(runID, now, false, false, false, false)
 }
-func (r *RunsRepo) beginWorkspaceLease(runID string, now time.Time, touch, restoring, sopPreparation bool, preempted ...*string) (string, error) {
+
+// BeginWorkspaceCheckpointSaveIgnoringBackoff acquires a cleanup save lease
+// immediately even if an earlier unarchiveable failure pushed SaveRetryAt into
+// the future, allowing already-stuck terminal runs to recover on the next sweep.
+func (r *RunsRepo) BeginWorkspaceCheckpointSaveIgnoringBackoff(runID string, now time.Time) (string, error) {
+	return r.beginWorkspaceLease(runID, now, false, false, false, true)
+}
+
+func (r *RunsRepo) beginWorkspaceLease(runID string, now time.Time, touch, restoring, sopPreparation, ignoreBackoff bool, preempted ...*string) (string, error) {
 	raw := make([]byte, 24)
 	if _, err := rand.Read(raw); err != nil {
 		return "", err
@@ -152,7 +160,7 @@ func (r *RunsRepo) beginWorkspaceLease(runID string, now time.Time, touch, resto
 			token = ""
 			return nil
 		}
-		if !touch && checkpoint.SaveRetryAt != nil && now.Before(*checkpoint.SaveRetryAt) {
+		if !touch && !ignoreBackoff && checkpoint.SaveRetryAt != nil && now.Before(*checkpoint.SaveRetryAt) {
 			return ErrWorkspaceCheckpointBackoff
 		}
 		until := now.Add(workspaceUseTerm)
@@ -309,6 +317,63 @@ func (r *RunsRepo) ClaimCheckpointWorkspaceCleanup(runID, token string, revision
 			if err = tx.Model(&runNodeRow{}).Where("run_id = ? AND status IN ?", runID, []string{"running", "pending_input"}).Count(&count).Error; err != nil || count != 0 {
 				return err
 			}
+		}
+		result := tx.Model(&runRow{}).Where("id = ? AND revision = ?", runID, revision).Updates(map[string]any{"workspace_cleaned_at": now, "sandbox_id": ""})
+		claimed = result.RowsAffected == 1
+		return result.Error
+	}, r.admissionTxOptions()...)
+	return claimed, err
+}
+
+// ClaimUncheckpointableWorkspaceCleanup atomically claims terminal SOP
+// workspace cleanup when archiving failed permanently (for example because the
+// checkout exceeds checkpoint size limits or contains external Git worktree
+// metadata). Conversation workspaces, follow-up sessions, and non-terminal runs
+// (including waiting) are never allowed to skip checkpoint persistence.
+func (r *RunsRepo) ClaimUncheckpointableWorkspaceCleanup(runID, token string, revision int, now time.Time, skipError string) (bool, error) {
+	claimed := false
+	err := r.DB.Transaction(func(tx *gorm.DB) error {
+		row, err := r.takeRunForUpdate(tx, runID)
+		if err != nil {
+			return err
+		}
+		if row.Revision != revision || row.WorkspaceCleaned != nil || row.CleanupNotBefore != nil && now.Before(*row.CleanupNotBefore) {
+			return nil
+		}
+		if row.Kind == domain.RunKindWorkspace || row.WorkflowID == domain.FreeCollaborationWorkflowID {
+			return nil
+		}
+		if row.Status != "cancelled" && row.Status != "succeeded" && row.Status != "failed" {
+			return nil
+		}
+		var checkpoint WorkspaceCheckpoint
+		if err = tx.Omit("archive").Where("run_id = ? AND lease_token = ? AND lease_until > ?", runID, token, now).Take(&checkpoint).Error; err != nil {
+			return err
+		}
+		if checkpoint.FollowUp {
+			return nil
+		}
+		if row.Status == "failed" {
+			run := runFromRow(row)
+			if !isTopLevelSOP(run) || (run.ExecutionContext.WorkspaceRunID != "" && run.ExecutionContext.WorkspaceRunID != run.ID) || !sopWorkspaceIdleAt(run, checkpoint, now) {
+				return nil
+			}
+			active, err := r.hasActiveSOPTree(tx, run)
+			if err != nil || active {
+				return err
+			}
+		} else {
+			var count int64
+			if err = tx.Model(&runNodeRow{}).Where("run_id = ? AND status IN ?", runID, []string{"running", "pending_input"}).Count(&count).Error; err != nil || count != 0 {
+				return err
+			}
+		}
+		if err = tx.Model(&WorkspaceCheckpoint{}).Where("run_id = ? AND lease_token = ?", runID, token).Updates(map[string]any{
+			"error":         strings.TrimSpace(skipError),
+			"save_failures": 0,
+			"save_retry_at": nil,
+		}).Error; err != nil {
+			return err
 		}
 		result := tx.Model(&runRow{}).Where("id = ? AND revision = ?", runID, revision).Updates(map[string]any{"workspace_cleaned_at": now, "sandbox_id": ""})
 		claimed = result.RowsAffected == 1

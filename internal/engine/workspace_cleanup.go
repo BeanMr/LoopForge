@@ -226,7 +226,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 		}
 		return
 	}
-	managed, checkpointClaimed, releaseCheckpoint, checkpointErr := e.claimIdleConversationWorkspace(run, now)
+	managed, checkpointClaimed, checkpointSkipped, releaseCheckpoint, checkpointErr := e.claimIdleConversationWorkspaceForCleanup(run, now)
 	if releaseCheckpoint != nil {
 		defer releaseCheckpoint()
 	}
@@ -271,7 +271,7 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 			return
 		}
 	} else {
-		retainCache := checkpointClaimed && run.Status != "succeeded" && run.Status != "cancelled"
+		retainCache := checkpointClaimed && !checkpointSkipped && run.Status != "succeeded" && run.Status != "cancelled"
 		if err := e.reclaimLocalRunWorkspace(run.ID, retainCache); err != nil {
 			reset(err)
 			return
@@ -288,7 +288,11 @@ func (e *Engine) cleanupWorkspace(run domain.Run, now time.Time) {
 	}
 	message := ""
 	if idleSOPStatus(run) {
-		message = "工作区已达到空闲时限，已归档回收并释放运行名额"
+		if checkpointSkipped {
+			message = "工作区超出归档限制无法打包，已直接回收并释放运行名额"
+		} else {
+			message = "工作区已达到空闲时限，已归档回收并释放运行名额"
+		}
 	}
 	e.releaseCleanedRunAdmission(run, message)
 	log.Printf("cleaned workspace %s", run.ID)
