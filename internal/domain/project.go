@@ -235,6 +235,40 @@ type RepositoryContext struct {
 	// default to a first-level directory. An existing checkout can be at the
 	// workspace root (empty) or in a nested directory.
 	WorkspaceDir string `json:"workspaceDir,omitempty"`
+	// BindingSource records how this repository entered a dynamic-repository run:
+	// "initial", "approval_freeze", or "runtime_expanded".
+	BindingSource string `json:"bindingSource,omitempty"`
+	// AddedByNodeID records which workflow node froze or expanded this repository.
+	AddedByNodeID string `json:"addedByNodeId,omitempty"`
+	// Reason records the human/agent justification for including this repository.
+	Reason string `json:"reason,omitempty"`
+}
+
+const (
+	RepositoryBindingProvisional = "provisional"
+	RepositoryBindingFrozen      = "frozen"
+
+	RepositoryBindingSourceInitial         = "initial"
+	RepositoryBindingSourceApprovalFreeze  = "approval_freeze"
+	RepositoryBindingSourceRuntimeExpanded = "runtime_expanded"
+)
+
+// RepositoryScopeEntry describes one candidate or approved repository in a
+// dynamic-repository workflow (produced by analysis artifacts, confirmed on the
+// approval card, or appended during downstream execution).
+type RepositoryScopeEntry struct {
+	RepositoryID string `json:"repositoryId,omitempty"`
+	Project      string `json:"project,omitempty"`
+	CloneURL     string `json:"cloneUrl,omitempty"`
+	BaseBranch   string `json:"baseBranch,omitempty"`
+	ReadOnly     bool   `json:"readOnly,omitempty"`
+	Reason       string `json:"reason,omitempty"`
+}
+
+// RepositoryScopeArtifact is the standardized JSON payload emitted by an
+// upstream analysis node before the repository-freezing approval gate.
+type RepositoryScopeArtifact struct {
+	Repositories []RepositoryScopeEntry `json:"repositories"`
 }
 
 // GongfengRepoHost identifies links in older repository and run records.

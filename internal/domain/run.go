@@ -124,6 +124,33 @@ func (r Run) RepositoryContexts() []RepositoryContext {
 	return nil
 }
 
+// IsDynamicRepositories reports whether this run uses deferred repository freezing.
+func (r Run) IsDynamicRepositories() bool {
+	return r.WorkflowSnapshot.DynamicRepositories || r.ExecutionContext.RepositoryBindingState != ""
+}
+
+// RepositoryBindingState returns "provisional", "frozen", or "" for static runs.
+func (r Run) RepositoryBindingState() string {
+	if s := strings.TrimSpace(r.ExecutionContext.RepositoryBindingState); s != "" {
+		return s
+	}
+	if r.WorkflowSnapshot.DynamicRepositories {
+		return RepositoryBindingProvisional
+	}
+	return ""
+}
+
+// RuntimeExpandedRepositories returns repositories appended after the approval freeze.
+func (r Run) RuntimeExpandedRepositories() []RepositoryContext {
+	var out []RepositoryContext
+	for _, rc := range r.RepositoryContexts() {
+		if rc.BindingSource == RepositoryBindingSourceRuntimeExpanded {
+			out = append(out, rc)
+		}
+	}
+	return out
+}
+
 // UsesConversationWorkspace includes a dispatched LOOP and its child runs.
 func (r Run) UsesConversationWorkspace() bool {
 	return r.ExecutionContext.ExecutionPinned && r.ExecutionContext.WorkspaceRunID != "" && !r.IsWorkspace()

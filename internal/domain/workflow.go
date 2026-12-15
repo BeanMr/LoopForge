@@ -66,7 +66,13 @@ type WorkflowNode struct {
 	// CredentialEnv requests platform-managed credentials as environment
 	// variables for script and verification commands.
 	CredentialEnv   map[string]string  `json:"credentialEnv,omitempty"`
-	ExecutionScope  string             `json:"executionScope,omitempty"` // run, repositories; empty = run
+	// ExecutionScope is required for command gates: run or repositories.
+	ExecutionScope string `json:"executionScope,omitempty"` // run, repositories; empty = run
+	// FreezeRepositories marks an approval node as the dynamic repository freeze gate.
+	FreezeRepositories bool `json:"freezeRepositories,omitempty"`
+	// RepositoryScopeArtifact names the upstream JSON artifact proposing candidate
+	// repositories for a FreezeRepositories approval gate (defaults to "repository-scope").
+	RepositoryScopeArtifact string `json:"repositoryScopeArtifact,omitempty"`
 	Command         string             `json:"command,omitempty"`        // legacy command-node payload
 	ArtifactOutputs []ArtifactContract `json:"artifactOutputs,omitempty"`
 	JoinRule        string             `json:"joinRule,omitempty"`
@@ -187,6 +193,10 @@ type WorkflowDefinition struct {
 	AutoSelectSandbox bool `json:"autoSelectSandbox,omitempty"`
 	// BrowserVerification opts LOOP agents into preparing the built-in browser.
 	BrowserVerification bool `json:"browserVerification,omitempty"`
+	// DynamicRepositories enables discovery-first runs that start with read-only
+	// entry repository context, freeze approved repositories at an approval gate,
+	// and allow audited append-only expansion within the entry repo's trusted org.
+	DynamicRepositories bool `json:"dynamicRepositories,omitempty"`
 
 	ProjectCredentialIDs []string `json:"projectCredentialIds,omitempty"`
 	// MetricCategory 是受控的统计标签（需求开发/Bug 修复/…），用于交付指标归类。

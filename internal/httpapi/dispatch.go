@@ -253,7 +253,11 @@ func dispatchIssue(d *deps, req dispatchRequest) (domain.Task, error) {
 	// sees the real per-repository directories. The engine re-assigns the
 	// same values.
 	domain.AssignRepositoryDirs(repositories)
-	if len(repositories) > 0 && req.WorkspaceRunID == "" {
+	dynamicRepos := false
+	if wf, ok := d.repo.Workflow(workflowID); ok && wf.DynamicRepositories {
+		dynamicRepos = true
+	}
+	if len(repositories) > 0 && req.WorkspaceRunID == "" && !dynamicRepos {
 		if len(repositories) == 1 {
 			input += "\n\nRepository context (frozen): the repository is checked out in a first-level subdirectory; LOOP deliverables stay at the workspace root"
 		} else {

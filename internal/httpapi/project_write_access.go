@@ -143,9 +143,10 @@ func (d deps) workflowVisible(wf domain.WorkflowDefinition, allowedProjects map[
 }
 
 var guardedRunWrites = map[string]bool{
-	"/api/runs/:id":                    true,
-	"/api/runs/:id/approve":            true,
-	"/api/runs/:id/reject":             true,
+	"/api/runs/:id":                     true,
+	"/api/runs/:id/approve":             true,
+	"/api/runs/:id/repositories/expand": true,
+	"/api/runs/:id/reject":              true,
 	"/api/runs/:id/retry":              true,
 	"/api/runs/:id/decline-retry":      true,
 	"/api/runs/:id/cancel":             true,

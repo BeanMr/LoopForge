@@ -334,13 +334,168 @@ function bindApprovalReminders(){
   window.addEventListener('focus',()=>void checkApprovalReminders());
   setInterval(()=>void checkApprovalReminders(),60000);
 }
+function runHasRoutingDecision(run){
+  const nodes=run?.nodes||{};
+  for(const nr of Object.values(nodes)){
+    if(!nr)continue;
+    if(nr.routeDecision)return true;
+    const pendingRoute=nr.gateResult?.route;
+    if(nr.status==='waiting_approval'&&!String(nr.activity||'').includes('用户暂停')&&((Array.isArray(pendingRoute)&&pendingRoute.length>0)||(typeof pendingRoute==='string'&&pendingRoute.trim()!=='')))return true;
+  }
+  return false;
+}
+function shouldFreezeRepositoriesAtNode(run,node){
+  if(!run||!node)return false;
+  if(node.freezeRepositories)return true;
+  const dynamic=Boolean(run.workflowSnapshot?.dynamicRepositories||run.executionContext?.repositoryBindingState);
+  const binding=String(run.executionContext?.repositoryBindingState||'').trim();
+  return dynamic&&(!binding||binding==='provisional')&&node.type==='approval';
+}
+function dynamicRepoFreezePanelHTML(run,node){
+  if(!shouldFreezeRepositoriesAtNode(run,node))return '';
+  const workBranch=String(run?.executionContext?.dynamicWorkBranch||'').trim();
+  const branchBadge=workBranch?`<span class="repo-freeze-meta" data-i18n-data>${lfT('统一工作分支：','Unified work branch: ')}<code>${escapeHTML(workBranch)}</code></span>`:'';
+  return `<div class="repo-freeze-panel" data-repo-freeze-panel="${escapeHTML(run.id)}" data-repo-freeze-node="${escapeHTML(node.id)}">
+    <div class="repo-freeze-head">
+      <strong class="callout-label" data-i18n-data>${lfT('拟冻结仓库清单（确认通过时原子冻结）','Repositories to freeze on approval')}</strong>
+      ${branchBadge}
+    </div>
+    <div class="repo-freeze-body" data-repo-freeze-body><span class="repo-freeze-loading" data-i18n-data>${lfT('正在加载拟冻结仓库清单…','Loading proposed repositories…')}</span></div>
+  </div>`;
+}
+function runtimeExpandedReposHTML(run){
+  const expanded=(run?.repositories||[]).filter(rc=>rc?.bindingSource==='runtime_expanded');
+  if(!expanded.length)return '';
+  const rows=expanded.map(rc=>{
+    const branch=rc.baseBranch||rc.defaultBranch||'';
+    const wb=rc.workBranch?` → <code>${escapeHTML(rc.workBranch)}</code>`:'';
+    const by=rc.addedByNodeId?` · <span data-i18n-data>${lfT('追加节点：','Added by: ')}<code>${escapeHTML(rc.addedByNodeId)}</code></span>`:'';
+    const reason=rc.reason?`<p class="repo-expanded-reason" data-i18n-data>${escapeHTML(rc.reason)}</p>`:'';
+    return `<li><span class="repo-expanded-tag" data-i18n-data>${lfT('[审批后追加]','[Expanded after approval]')}</span> <b>${escapeHTML(rc.name||rc.repositoryId||rc.cloneUrl||'')}</b> <code>${escapeHTML(branch)}</code>${wb}${by}${reason}</li>`;
+  }).join('');
+  return `<div class="repo-expanded-audit" data-repo-expanded-audit>
+    <strong class="callout-label" data-i18n-data>${lfT('审批后运行期追加仓库（请终审核对）','Repositories expanded after initial freeze (verify before delivery)')}</strong>
+    <ul class="repo-expanded-list">${rows}</ul>
+  </div>`;
+}
+function readFrozenRepositories(fromEl){
+  const root=fromEl?.closest?.('[data-human-context-root], .approval-callout, .ap-card, .issue-outcome, .node-inspector, .human-decision');
+  const panel=root?.querySelector?.('[data-repo-freeze-panel]');
+  if(!panel||panel.dataset.repoFreezeLoaded!=='1')return undefined;
+  const rows=[...panel.querySelectorAll('[data-repo-freeze-row]')];
+  const out=[];
+  for(const row of rows){
+    const include=row.querySelector('[data-freeze-include]');
+    if(include&&!include.checked)continue;
+    const repositoryId=String(row.dataset.repositoryId||'').trim();
+    const project=String(row.dataset.project||'').trim();
+    const cloneUrl=String(row.dataset.cloneUrl||'').trim();
+    const baseBranch=String(row.querySelector('[data-freeze-branch]')?.value||'').trim();
+    const readOnly=row.querySelector('[data-freeze-readonly]')?.value==='readonly';
+    const reason=String(row.dataset.reason||'').trim();
+    if(!repositoryId&&!project&&!cloneUrl)continue;
+    const entry={baseBranch,readOnly};
+    if(repositoryId)entry.repositoryId=repositoryId;
+    if(project)entry.project=project;
+    if(cloneUrl)entry.cloneUrl=cloneUrl;
+    if(reason)entry.reason=reason;
+    out.push(entry);
+  }
+  return out;
+}
+function repoFreezeRowHTML(item,registered){
+  const label=item.project||item.name||item.repositoryId||item.cloneUrl||'';
+  const branch=item.baseBranch||item.defaultBranch||'';
+  const readOnly=Boolean(item.readOnly);
+  const autoBadge=!registered?`<span class="repo-freeze-badge" data-i18n-data>${lfT('[审批后自动登记]','[Auto-register on approve]')}</span>`:'';
+  const reasonHTML=item.reason?`<div class="repo-freeze-reason" data-i18n-data>${escapeHTML(item.reason)}</div>`:'';
+  return `<div class="repo-freeze-row" data-repo-freeze-row data-repository-id="${escapeHTML(item.repositoryId||'')}" data-project="${escapeHTML(item.project||'')}" data-clone-url="${escapeHTML(item.cloneUrl||'')}" data-reason="${escapeHTML(item.reason||'')}">
+    <label class="repo-freeze-check"><input type="checkbox" data-freeze-include checked><span class="repo-freeze-name" data-i18n-skip>${escapeHTML(label)}</span>${autoBadge}</label>
+    <div class="repo-freeze-controls">
+      <input type="text" class="input repo-freeze-branch" data-freeze-branch value="${escapeHTML(branch)}" placeholder="feature-130" aria-label="${escapeHTML(lfT('目标分支','Target branch'))}">
+      <select class="select repo-freeze-mode" data-freeze-readonly aria-label="${escapeHTML(lfT('写入权限','Access mode'))}">
+        <option value="write"${!readOnly?' selected':''}>${lfT('可写','Writable')}</option>
+        <option value="readonly"${readOnly?' selected':''}>${lfT('只读','Read-only')}</option>
+      </select>
+    </div>
+    ${reasonHTML}
+  </div>`;
+}
+async function hydrateDynamicRepoFreezePanels(root){
+  if(!root)return;
+  const panels=[...root.querySelectorAll('[data-repo-freeze-panel]')];
+  for(const panel of panels){
+    if(panel.dataset.repoFreezeLoaded==='1'||panel.dataset.repoFreezeLoading==='1')continue;
+    const runId=panel.dataset.repoFreezePanel;
+    const body=panel.querySelector('[data-repo-freeze-body]');
+    if(!runId||!body)continue;
+    panel.dataset.repoFreezeLoading='1';
+    try{
+      const scope=await api(`/api/runs/${encodeURIComponent(runId)}/repository-scope`,{silent:true});
+      const available=Array.isArray(scope?.availableRepositories)?scope.availableRepositories:[];
+      const availableKeys=new Set(available.map(r=>String(r.cloneUrl||'').replace(/\.git$/,'').replace(/\/+$/,'').toLowerCase()));
+      const availableIds=new Set(available.map(r=>r.id));
+      const proposed=Array.isArray(scope?.proposed)&&scope.proposed.length?scope.proposed:(scope?.repositories||[]).map(rc=>({
+        repositoryId:rc.repositoryId,
+        project:rc.name,
+        cloneUrl:rc.cloneUrl,
+        baseBranch:rc.baseBranch||rc.defaultBranch,
+        readOnly:Boolean(rc.readOnly),
+        reason:rc.reason||'',
+      }));
+      const trustHint=scope?.trustedHost&&scope?.trustedOrg
+        ?`<div class="repo-freeze-trust" data-i18n-data>${lfT(`受信任范围：${scope.trustedHost}/${scope.trustedOrg}/*（域外地址将被拒绝）`,`Trusted scope: ${scope.trustedHost}/${scope.trustedOrg}/* (external URLs are rejected)`)}</div>`
+        :'';
+      const rowsHTML=proposed.map(item=>{
+        const normUrl=String(item.cloneUrl||'').replace(/\.git$/,'').replace(/\/+$/,'').toLowerCase();
+        const registered=(item.repositoryId&&availableIds.has(item.repositoryId))||(normUrl&&availableKeys.has(normUrl))||(item.project&&available.some(r=>String(r.cloneUrl||'').toLowerCase().includes('/'+String(item.project).toLowerCase())));
+        return repoFreezeRowHTML(item,registered);
+      }).join('');
+      const listId=`repo-freeze-list-${escapeHTML(runId)}`;
+      const datalist=`<datalist id="${listId}">${available.map(r=>`<option value="${escapeHTML(r.cloneUrl||r.name||r.id)}">${escapeHTML(r.name||r.id)} (${escapeHTML(r.defaultBranch||'')})</option>`).join('')}</datalist>`;
+      const defaultBranch=(scope?.repositories?.[0]?.baseBranch)||'feature-130';
+      body.innerHTML=`${trustHint}<div class="repo-freeze-rows" data-repo-freeze-rows>${rowsHTML||`<p class="repo-freeze-empty" data-i18n-data>${lfT('上游尚未产出 repository-scope 产物，请在下方手动添加待冻结仓库。','No repository-scope artifact found yet; add repositories below.')}</p>`}</div>
+        <div class="repo-freeze-add">
+          ${datalist}
+          <input type="text" class="input" list="${listId}" data-freeze-add-repo placeholder="${escapeHTML(lfT('添加同组织仓库（如 hiaip-chat 或完整 URL）','Add same-org repo (e.g. hiaip-chat or URL)'))}">
+          <input type="text" class="input repo-freeze-branch" data-freeze-add-branch value="${escapeHTML(defaultBranch)}" placeholder="feature-130">
+          <button type="button" class="button ghost small" data-freeze-add-btn>${lfT('+ 添加','+ Add')}</button>
+        </div>`;
+      const addBtn=body.querySelector('[data-freeze-add-btn]');
+      const addInput=body.querySelector('[data-freeze-add-repo]');
+      const addBranch=body.querySelector('[data-freeze-add-branch]');
+      if(addBtn&&addInput){
+        addBtn.onclick=()=>{
+          const val=String(addInput.value||'').trim();
+          const br=String(addBranch?.value||defaultBranch).trim();
+          if(!val)return;
+          const matched=available.find(r=>r.cloneUrl===val||r.name===val||r.id===val);
+          const item=matched
+            ?{repositoryId:matched.id,project:matched.name,cloneUrl:matched.cloneUrl,baseBranch:br||matched.defaultBranch,readOnly:false}
+            :(/^https?:\/\/|^ssh:\/\/|^git@/i.test(val)?{cloneUrl:val,project:val,baseBranch:br,readOnly:false}:{project:val,baseBranch:br,readOnly:false});
+          const rowsEl=body.querySelector('[data-repo-freeze-rows]');
+          rowsEl?.querySelector('.repo-freeze-empty')?.remove();
+          rowsEl?.insertAdjacentHTML('beforeend',repoFreezeRowHTML(item,Boolean(matched)));
+          addInput.value='';
+        };
+      }
+      panel.dataset.repoFreezeLoaded='1';
+    }catch(err){
+      body.innerHTML=`<p class="repo-freeze-empty" data-i18n-data>${escapeHTML(err.message||lfT('加载仓库清单失败','Failed to load repository scope'))}</p>`;
+    }finally{
+      delete panel.dataset.repoFreezeLoading;
+    }
+  }
+}
 function humanDecisionPanelHTML(runId,nodeId,nr,node,nodes,run=cachedRun(runId)){
   if(run?.status==='queued')return '';
   if(run&&!run.pauseRequested&&runRecoveryKind(nr))return failedNodeRecoveryCalloutHTML(runId,node||{id:nodeId},nr,{run});
   const field=isScriptWorkflowNode(node)?'':humanContextFieldHTML(nr?.gateResult?.actionRequired||nr?.gateResult?.findings?.length||node?.taskPrompt);
+  const freezePanel=canDecideRun(run)?dynamicRepoFreezePanelHTML(run,node):'';
+  const expandedAudit=runtimeExpandedReposHTML(run);
   const buttons=waitingActionButtons(runId,nodeId,nr,node,nodes,run);
-  const actions=canDecideRun(run)?(buttons?`${field}<div class="ap-buttons">${buttons}</div>${approvalActionScopeHTML(nr,node)}`:''):runReadOnlyHTML(run);
-  return `<div class="human-decision" data-human-context-root>${approvalQuestionHTML(nr,run,node)}${approvalReviewLinksHTML(run,node)}${actions}${humanGateSectionsHTML(nr)}</div>`;
+  const actions=canDecideRun(run)?(buttons?`${freezePanel}${field}<div class="ap-buttons">${buttons}</div>${approvalActionScopeHTML(nr,node)}`:''):runReadOnlyHTML(run);
+  return `<div class="human-decision" data-human-context-root>${approvalQuestionHTML(nr,run,node)}${expandedAudit}${approvalReviewLinksHTML(run,node)}${actions}${humanGateSectionsHTML(nr)}</div>`;
 }
 function failedNodeId(run){
   const nodes=run?.workflowSnapshot?.nodes||[];
@@ -568,6 +723,10 @@ function isRunPausedForAgent(run){
 function refreshRunSOPButtonHTML(run){
   if(!run||!['waiting','failed','cancelled','succeeded'].includes(run.status)||
     Object.values(run.nodes||{}).some(n=>['running','pending_input'].includes(n?.status)))return '';
+  const routed=typeof runHasRoutingDecision==='function'
+    ? runHasRoutingDecision(run)
+    : Object.values(run.nodes||{}).some(n=>Boolean(n?.routeDecision));
+  if(routed)return '';
   const latest=(state.data.workflows||[]).find(w=>w.id===run.workflowId);
   if(!latest)return '';
   const snapshot=run.workflowSnapshot?.id?run.workflowSnapshot:cachedRun(run.id)?.workflowSnapshot;
@@ -696,6 +855,7 @@ function bindWaitingActions(root){
   root.querySelectorAll('[data-run-recovery-new]').forEach(b=>b.onclick=()=>restartWithCurrentConfig(b.dataset.runRecoveryNew));
   root.querySelectorAll('[data-decline-retry]').forEach(b=>b.onclick=()=>declineRetry(b.dataset.declineRetry,b.dataset.node));
   bindPausedResumeActions(root);
+  void hydrateDynamicRepoFreezePanels(root);
   root.querySelectorAll('[data-refresh-run-sop]').forEach(b=>b.onclick=()=>refreshRunSOP(b.dataset.refreshRunSop));
 }
 function approvalItems(){
@@ -718,7 +878,7 @@ async function cancelRunFlow(runId){
   if(!await afConfirm({title:'取消流程确认',message:'确定取消该流程？取消后将不再出现在待我确认列表，对应需求可重新派发。',confirmText:'确认取消',isDanger:true}))return;
   try{await api(`/api/runs/${encodeURIComponent(runId)}/cancel`,{method:'POST'});toast('流程已取消','ok');await renderApprovals()}catch(e){toast(e.message,'err')}
 }
-async function approveRun(runId,nodeId,fromEl){if(queuedRunActionBlocked(runId))return;const run=cachedRun(runId),node=run?.nodes?.[nodeId];if(!runAcceptsApproval(run)||(node&&(node.status!=='waiting_approval'||runRecoveryKind(node)||turnsExhausted(node))))return toast(lfT('当前节点需要恢复或已经处理。请刷新运行。','This step needs recovery or has already been handled. Refresh the run.'),'err');try{await api(`/api/runs/${encodeURIComponent(runId)}/approve`,{method:'POST',body:JSON.stringify(withHumanContext({nodeId,context:readHumanContext(fromEl)}))});toast('已批准，流程继续','ok');await renderApprovals();if(state.drawerOpen&&state.issueDetailData?.issue)openIssueDetail(state.issueDetailData.issue.id,'sop')}catch(e){toast(e.message,'err')}}
+async function approveRun(runId,nodeId,fromEl){if(queuedRunActionBlocked(runId))return;const run=cachedRun(runId),node=run?.nodes?.[nodeId];if(!runAcceptsApproval(run)||(node&&(node.status!=='waiting_approval'||runRecoveryKind(node)||turnsExhausted(node))))return toast(lfT('当前节点需要恢复或已经处理。请刷新运行。','This step needs recovery or has already been handled. Refresh the run.'),'err');const repositories=readFrozenRepositories(fromEl);const payload=withHumanContext({nodeId,context:readHumanContext(fromEl)});if(Array.isArray(repositories))payload.repositories=repositories;try{await api(`/api/runs/${encodeURIComponent(runId)}/approve`,{method:'POST',body:JSON.stringify(payload)});toast('已批准，流程继续','ok');await renderApprovals();if(state.drawerOpen&&state.issueDetailData?.issue)openIssueDetail(state.issueDetailData.issue.id,'sop')}catch(e){toast(e.message,'err')}}
 async function rejectRun(runId,nodeId,fromEl){if(queuedRunActionBlocked(runId))return;const target=String(fromEl?.dataset?.target||'').trim(),targetName=String(fromEl?.dataset?.targetName||target).trim();if(!target)return toast(lfT('当前节点没有配置上游返工目标','This step has no upstream step to send work back to'),'err');const reason=await afPrompt({title:lfT(`退回上游「${targetName}」重做`,`Send work back to “${targetName}”`),titleData:true,message:lfT(`将重置「${targetName}」及其全部下游节点。请输入返工原因：`,`This resets “${targetName}” and everything after it. Enter the reason:`),messageData:true,defaultValue:lfT('验证未通过，请上游修复后重新提交','Verification failed — fix it upstream and resubmit')});if(reason===null||reason===undefined)return;try{await api(`/api/runs/${runId}/reject`,{method:'POST',body:JSON.stringify(withHumanContext({nodeId,targetId:target,reason,context:readHumanContext(fromEl)}))});toast(lfT(`已退回「${targetName}」，开始重跑后续流程`,`Sent back to “${targetName}”. Rerunning downstream`),'ok',undefined,{data:true});await renderApprovals();if(state.drawerOpen&&state.issueDetailData?.issue)openIssueDetail(state.issueDetailData.issue.id,'sop')}catch(e){toast(e.message,'err')}}
 function approvalStatusBadgeHTML(paused){
   const [tone,icon,label]=paused?['neutral','pause','已暂停']:['warn','pending-review','待确认'];

@@ -407,10 +407,11 @@ type RejectRequest struct {
 // HumanDecision is the shared payload for approve / retry so operators can
 // attach extra facts (failed test names, links) that later nodes will see.
 type HumanDecision struct {
-	Expected *NodeDecisionExpectation `json:"expected,omitempty"`
-	NodeID   string                   `json:"nodeId"`
-	Reason   string                   `json:"reason,omitempty"`
-	Context  string                   `json:"context,omitempty"`
+	Expected     *NodeDecisionExpectation `json:"expected,omitempty"`
+	NodeID       string                   `json:"nodeId"`
+	Reason       string                   `json:"reason,omitempty"`
+	Context      string                   `json:"context,omitempty"`
+	Repositories []RepositoryScopeEntry   `json:"repositories,omitempty"`
 }
 
 // NodeDecisionExpectation binds a workbench action to the attempt being viewed.

@@ -533,6 +533,13 @@
               </label>
               <div id="workflowBrowserVerificationHint" class="flow-field-hint">开启后为 LOOP 中的 Agent 准备 Chromium 和 Playwright MCP。</div>
             </div>
+            <div class="flow-field-wrap">
+              <label for="workflowDynamicRepositories" class="flow-field-label">
+                动态定仓（分析后冻结）
+                <input id="workflowDynamicRepositories" type="checkbox" role="switch" aria-describedby="workflowDynamicRepositoriesHint" disabled>
+              </label>
+              <div id="workflowDynamicRepositoriesHint" class="flow-field-hint">开启后先以入口仓只读调查，在审批节点确认并冻结本次要改动的全部仓库，后续允许同组织内受控追加。</div>
+            </div>
             <div id="workflowProjectCredentials" class="flow-field-wrap" hidden>
               <div class="flow-field-label">项目凭据</div>
               <div class="project-credential-choices" data-workflow-credential-list role="group" aria-label="项目凭据"></div>

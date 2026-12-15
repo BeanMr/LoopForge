@@ -52,7 +52,9 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 	}
 	replacements := []string{"{{input}}", run.Input, "{{repository}}", promptRepositoryLine(run)}
 	repositories := run.RepositoryContexts()
-	if run.UsesConversationWorkspace() {
+	if run.IsDynamicRepositories() && len(repositories) > 0 {
+		prompt += renderDynamicRepositoryContext(run, lang)
+	} else if run.UsesConversationWorkspace() {
 		prompt += lang.Text("\n\n## 对话工作区\n\n在交接的工作区内继续，保留已有文件和本地改动。", "\n\n## Conversation workspace\n\nContinue in the handed-off workspace. Preserve existing files and local changes.")
 		for _, repository := range repositories {
 			dir := repository.WorkspaceDir
@@ -151,8 +153,29 @@ func applyPromptPlaceholders(st *repo.Store, wf domain.WorkflowDefinition, node 
 // run's primary repository.
 func promptRepositoryLine(run domain.Run) string {
 	lang := locale.Language(run.ExecutionContext.Language)
-	if run.Repository.RepositoryID == "" {
+	repos := run.RepositoryContexts()
+	if len(repos) == 0 || (len(repos) == 1 && repos[0].RepositoryID == "") {
 		return lang.Text("未绑定代码仓库", "No repository is bound")
+	}
+	if run.IsDynamicRepositories() {
+		parts := make([]string, 0, len(repos))
+		for _, rc := range repos {
+			mode := lang.Text("可写", "writable")
+			if rc.ReadOnly {
+				mode = lang.Text("只读", "read-only")
+			}
+			wb := strings.TrimSpace(rc.WorkBranch)
+			if wb != "" {
+				parts = append(parts, fmt.Sprintf("%s [%s, 基线 %s, 工作分支 %s]", rc.Name, mode, repositoryBaseBranch(rc), wb))
+			} else {
+				parts = append(parts, fmt.Sprintf("%s [%s, 基线 %s]", rc.Name, mode, repositoryBaseBranch(rc)))
+			}
+		}
+		stateLabel := lang.Text("调查态未冻结", "provisional")
+		if run.RepositoryBindingState() == domain.RepositoryBindingFrozen {
+			stateLabel = lang.Text("已冻结", "frozen")
+		}
+		return fmt.Sprintf("%s（%s）", strings.Join(parts, "；"), stateLabel)
 	}
 	identity := run.Repository.GongfengProjectID
 	if run.Repository.Provider == domain.RepositoryProviderSSH {

@@ -1207,6 +1207,12 @@ function bind(){
     state.workflow.browserVerification=e.target.checked;
     dirty();
   };
+  const dynamicReposToggle=$('#workflowDynamicRepositories');
+  if(dynamicReposToggle)dynamicReposToggle.onchange=e=>{
+    if(flowReadOnly())return;
+    state.workflow.dynamicRepositories=e.target.checked;
+    dirty();
+  };
   $('#workflowTags').oninput=e=>{if(!state.workflow)return;state.workflow.tags=e.target.value.split(',').map(x=>x.trim()).filter(Boolean);dirty()};
   $('#workflowMetricCategory').onchange=e=>{if(!state.workflow)return;state.workflow.metricCategory=e.target.value;dirty()};
   $('#workflowSOPLane').onchange=e=>{if(!state.workflow)return;state.workflow.sopLane=e.target.value;dirty()};

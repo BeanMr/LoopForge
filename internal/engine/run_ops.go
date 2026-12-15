@@ -152,78 +152,7 @@ func (e *Engine) Pause(runID string) error {
 }
 
 func (e *Engine) Approve(runID, nodeID, humanContext string, expected ...NodeExpectation) error {
-	e.stateMu.Lock()
-	defer e.stateMu.Unlock()
-	r, ok := e.repo.RunState(runID)
-	if !ok {
-		return fmt.Errorf("run not found")
-	}
-	lang := locale.Language(r.ExecutionContext.Language)
-	if e.executes() && e.workspaceBlocked(r) {
-		return fmt.Errorf(lang.Text("run %s 的工作区绑定在 %s:%s，请在绑定实例上审批（或清理该 run 的 workspace 绑定后重试）", "Run %s has its workspace bound to %s:%s. Approve it on that instance, or clear its workspace binding and retry."), runID, r.WorkspaceHost, r.WorkspaceRoot)
-	}
-	if e.executes() {
-		var err error
-		r, err = e.acquireLease(r)
-		if err != nil {
-			return err
-		}
-	}
-	if err := checkNodeExpectation(r, expected); err != nil {
-		return err
-	}
-	if err := forbidClosedGongfengIssue(e.repo, r); err != nil {
-		return err
-	}
-	n := r.Nodes[nodeID]
-	if n == nil || n.Status != "waiting_approval" || (!r.AcceptsApproval() && !stalePauseAtGate(r, n)) {
-		return fmt.Errorf("node is not waiting for approval")
-	}
-	if n.RecoveryKind() != "" || n.AwaitingRetryDecision() {
-		return fmt.Errorf("%s", lang.Text("节点执行失败，请先恢复执行", "This step failed; recover the run before approving."))
-	}
-	wf := workflowForRun(e.repo, r)
-	var routeDecision *domain.RouteDecision
-	if n.GateResult != nil {
-		if n.RouteDecision != nil {
-			routeDecision = n.RouteDecision
-		} else {
-			var definition *domain.WorkflowNode
-			for i := range wf.Nodes {
-				if wf.Nodes[i].ID == nodeID {
-					definition = &wf.Nodes[i]
-					break
-				}
-			}
-			if definition == nil {
-				return fmt.Errorf("approval node definition not found")
-			}
-			var err error
-			routeDecision, err = e.decideNodeRoute(context.Background(), r.ID, wf, *definition, n.GateResult.Route, routingArtifactsForNode(r, nodeID))
-			if err != nil {
-				return err
-			}
-		}
-	}
-	n.Status = "succeeded"
-	n.RouteDecision = routeDecision
-	n.FinishedAt = time.Now().UTC()
-	note := recordHumanContext(&r, nodeID, lang.Text("人工批准继续", "Approved to continue"), humanContext)
-	decision := "# Approval\n\nApproved by a human gate.\n"
-	if note != "" {
-		decision += "\n" + note + "\n"
-	}
-	appendArtifact(&r, nodeID, n.Attempt, "decision", "decision.md", "text/markdown", []byte(decision))
-	approvedMsg := lang.Text("人工门禁已通过", "Human approval passed")
-	e.event(&r, nodeID, "gate.approved", approvedMsg)
-	appendControlTelemetry(&r, nodeID, "gate.approved", approvedMsg)
-	if routeDecision != nil {
-		e.event(&r, nodeID, "route.decided", fmt.Sprintf(lang.Text("人工批准路由：%v", "Approved route: %v"), routeDecision.Values))
-	}
-	r.Status = "running"
-	// Older clients can omit the node expectation. The run revision still
-	// protects a pause or cancellation that arrived after this approval read.
-	return e.persistControlDecision(runID, r, true)
+	return e.ApproveWithRepositories(runID, nodeID, humanContext, nil, expected...)
 }
 
 // Pass marks a failed (or paused) node as succeeded so downstream can

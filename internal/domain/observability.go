@@ -50,6 +50,12 @@ type TelemetryContext struct {
 	// nodes to disk. Empty is the legacy per-node layout; shared gives every
 	// node in a new Run the same repository and Git index.
 	RunnerWorkspaceLayout string `json:"runnerWorkspaceLayout,omitempty"`
+	// RepositoryBindingState tracks dynamic repository runs ("provisional" before
+	// approval freeze, "frozen" after freeze; empty for static runs).
+	RepositoryBindingState string `json:"repositoryBindingState,omitempty"`
+	// DynamicWorkBranch holds the unified work branch allocated when a dynamic
+	// repository run starts, applied to writable repositories upon freeze/expand.
+	DynamicWorkBranch string `json:"dynamicWorkBranch,omitempty"`
 	IssueNumber           int    `json:"issueNumber,omitempty"`
 	TaskID                string `json:"taskId,omitempty"`
 	ScheduleJobID         string `json:"scheduleJobId,omitempty"`

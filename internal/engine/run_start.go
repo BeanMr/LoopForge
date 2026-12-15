@@ -236,6 +236,19 @@ func (e *Engine) startWorkflowDefinitionSeeded(ctx context.Context, wf domain.Wo
 		if err := e.assignSOPWorkBranches(ctx, executionContext, repositories, input, time.Now().UTC(), nil); err != nil {
 			return domain.Run{}, err
 		}
+		if wf.DynamicRepositories && len(repositories) > 0 {
+			wb := strings.TrimSpace(repositories[0].WorkBranch)
+			if wb == "" {
+				wb = defaultWorkBranch(executionContext.IssueNumber, executionContext.IssueID, time.Now().UTC())
+			}
+			executionContext.DynamicWorkBranch = wb
+			executionContext.RepositoryBindingState = domain.RepositoryBindingProvisional
+			for i := range repositories {
+				repositories[i].ReadOnly = true
+				repositories[i].WorkBranch = ""
+				repositories[i].BindingSource = domain.RepositoryBindingSourceInitial
+			}
+		}
 		if err := e.requireRunnerRepositoryCapabilities(executionContext.ExecutionRunnerID, repositories); err != nil {
 			return domain.Run{}, err
 		}
