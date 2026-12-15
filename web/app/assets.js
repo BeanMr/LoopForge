@@ -867,9 +867,10 @@ async function openSkillFilePreview(skill, path, opener){
       const body=isImg
         ? `<div class="artifact-body"><img src="${objectURL}" alt="${escapeHTML(path)}" style="max-width:100%"></div>`
         : viewMode==='preview'
-          ? `<div class="artifact-body"><div class="markdown-body">${renderMarkdown(text)}</div></div>`
+          ? `<div class="artifact-body"><div class="markdown-body">${renderMarkdown(text,{diagrams:true})}</div></div>`
           : `<div class="artifact-body"><pre class="artifact-content">${highlightCode(text, lang)}</pre></div>`;
       host.innerHTML=`<div class="artifact-preview-toolbar"><div class="artifact-toolbar-left">${isMd?`<div class="artifact-view-mode"><button type="button" class="artifact-mode-btn ${viewMode==='preview'?'active':''}" data-mode="preview">渲染预览</button><button type="button" class="artifact-mode-btn ${viewMode==='source'?'active':''}" data-mode="source">源码</button></div>`:''}<div class="artifact-evidence-badges"><span>SHA-256: <code>${escapeHTML((ref.sha256||'—').slice(0,16))}${(ref.sha256||'').length>16?'…':''}</code></span><span>${fmtBytes(ref.size||blob.size||0)}</span></div></div></div>${body}`;
+      if(isMd&&viewMode==='preview'&&typeof hydrateDiagramFigures==='function')void hydrateDiagramFigures(host);
       host.querySelectorAll('.artifact-mode-btn').forEach(btn=>btn.onclick=()=>{
         viewMode=btn.dataset.mode;
         renderModal();
