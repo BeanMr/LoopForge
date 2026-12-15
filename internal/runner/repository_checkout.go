@@ -56,7 +56,8 @@ func checkoutRepositoryForPreparation(ctx context.Context, workspace string, rep
 	if err := runtime.RestoreLegacyProjectAgentConfig(ctx, workspace); err != nil {
 		return err
 	}
-	if _, ok := gitwork.RevParse(ctx, workspace, "HEAD"); !ok {
+	head, ok := gitwork.RevParse(ctx, workspace, "HEAD")
+	if !ok {
 		// A killed clone leaves .git before there are refs or checked-out files.
 		// Never remove an index, refs or source files from a damaged checkout.
 		if err := removeIncompleteClone(ctx, workspace); err != nil {
@@ -72,21 +73,15 @@ func checkoutRepositoryForPreparation(ctx context.Context, workspace string, rep
 		// needs the local branch, because the remote copy is the one we pushed.
 		return checkoutCreatedRepositoryBranch(ctx, workspace, repository)
 	}
-	// When a dynamic-repository run upgrades a clean read-only discovery checkout
-	// sitting on its base branch to writable for the first time, create/track the
-	// newly assigned work branch without disturbing pre-existing local branches.
-	if workBranch, baseRef := strings.TrimSpace(repository.WorkBranch), strings.TrimSpace(repository.Ref); workBranch != "" && baseRef != "" && workBranch != baseRef {
-		current, _ := gitwork.C(ctx, workspace, "branch", "--show-current")
-		status, statusErr := gitwork.C(ctx, workspace, "status", "--porcelain=v1")
-		_, localWorkBranchExists := gitwork.RevParse(ctx, workspace, "refs/heads/"+workBranch)
-		if strings.TrimSpace(current) == baseRef && statusErr == nil && strings.TrimSpace(status) == "" && !localWorkBranchExists {
-			repoCtx := repositoryGitContext(ctx, *repository)
-			if _, err := gitwork.C(repoCtx, workspace, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+workBranch); err == nil {
-				if _, err := gitwork.C(repoCtx, workspace, "checkout", "--quiet", "-b", workBranch, "--track", "origin/"+workBranch); err != nil {
-					return fmt.Errorf("git checkout remote work branch %s: %w", workBranch, err)
-				}
-			} else if _, err := gitwork.C(repoCtx, workspace, "checkout", "--quiet", "-b", workBranch); err != nil {
-				return fmt.Errorf("git create work branch %s: %w", workBranch, err)
+	ref, branch := strings.TrimSpace(repository.Ref), strings.TrimSpace(repository.WorkBranch)
+	if ref != "" && branch != "" && branch != ref {
+		repoCtx := repositoryGitContext(ctx, *repository)
+		if _, created := gitwork.RevParse(repoCtx, workspace, "refs/heads/"+branch); !created {
+			// An interrupted fresh clone or a read-only discovery checkout upgraded
+			// after approval freeze can sit at the base commit without the work
+			// branch yet. Finish checking out the work branch if still at base.
+			if base, _ := gitwork.RevParse(repoCtx, workspace, "refs/remotes/origin/"+ref); head == base {
+				return checkoutGeneratedRepositoryBranch(repoCtx, workspace, branch, true)
 			}
 		}
 	}
