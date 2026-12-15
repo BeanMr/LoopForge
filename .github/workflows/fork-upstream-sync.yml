@@ -1,0 +1,281 @@
+name: fork-upstream-sync
+
+on:
+  schedule:
+    # Check upstream releases every 6 hours.
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      target_tag:
+        description: "Optional upstream release tag to sync (defaults to latest stable vX.Y.Z)"
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Check upstream state without pushing or opening PRs"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  actions: read
+  checks: read
+  contents: write
+  issues: write
+  packages: write
+  pull-requests: write
+
+concurrency:
+  group: fork-upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    outputs:
+      needs_verify: ${{ steps.plan.outputs.needs_verify }}
+      target_tag: ${{ steps.plan.outputs.target_tag }}
+      sync_branch: ${{ steps.plan.outputs.sync_branch }}
+      pr_number: ${{ steps.plan.outputs.pr_number }}
+      conflict: ${{ steps.plan.outputs.conflict }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: custom/main
+          fetch-depth: 0
+          token: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+
+      - name: Sync upstream main/tags and prepare custom/main merge PR
+        id: plan
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+          INPUT_TAG: ${{ inputs.target_tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          UPSTREAM_URL: https://github.com/Tencent/LoopForge.git
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --no-prune upstream main --tags
+          git fetch origin main custom/main --tags
+
+          # Keep fork/main as a pure fast-forward mirror of upstream/main and mirror upstream tags.
+          if [[ "$DRY_RUN" != "true" ]]; then
+            if git merge-base --is-ancestor origin/main upstream/main; then
+              git push origin refs/remotes/upstream/main:refs/heads/main || \
+                echo "::warning::Could not fast-forward fork/main (if upstream changed .github/workflows/*, configure repo secret FORK_SYNC_TOKEN with repo+workflow scopes)"
+            else
+              echo "::warning::fork/main is not an ancestor of upstream/main; skipping main fast-forward"
+            fi
+            # Push missing upstream release tags to fork.
+            upstream_tags="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -v -- '-' | sort -V)"
+            while IFS= read -r t; do
+              [[ -n "$t" ]] || continue
+              if ! git ls-remote --tags origin "refs/tags/${t}" | grep -q .; then
+                git push origin "refs/tags/${t}:refs/tags/${t}" || true
+              fi
+            done <<< "$upstream_tags"
+          fi
+
+          if [[ -n "$INPUT_TAG" ]]; then
+            target_tag="$INPUT_TAG"
+          else
+            target_tag="$(git tag -l 'v[0-9]*.[0-9]*.[0-9]*' | grep -v -- '-' | sort -V | tail -n 1)"
+          fi
+          if [[ -z "$target_tag" ]]; then
+            echo "No stable upstream release tag found" >&2
+            exit 1
+          fi
+          tag_commit="$(git rev-parse --verify "refs/tags/${target_tag}^{commit}")"
+          echo "Latest stable upstream tag: ${target_tag} (${tag_commit})"
+
+          if git merge-base --is-ancestor "$tag_commit" origin/custom/main; then
+            echo "custom/main already includes ${target_tag}. Nothing to do."
+            {
+              echo "needs_verify=false"
+              echo "target_tag=${target_tag}"
+              echo "conflict=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [[ "$DRY_RUN" == "true" ]]; then
+            echo "Dry-run: would merge ${target_tag} into custom/main"
+            {
+              echo "needs_verify=false"
+              echo "target_tag=${target_tag}"
+              echo "conflict=false"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          sync_branch="sync/upstream-${target_tag}"
+          git checkout -B "$sync_branch" origin/custom/main
+
+          set +e
+          git merge --no-edit --no-ff "$tag_commit" -m "chore(sync): merge upstream ${target_tag} into custom/main"
+          merge_rc=$?
+          set -e
+
+          if [[ $merge_rc -ne 0 ]]; then
+            conflicts="$(git diff --name-only --diff-filter=U | sed 's/^/- `/' | sed 's/$/`/')"
+            git merge --abort || true
+            title="[Upstream Sync] Merge conflict syncing ${target_tag} into custom/main"
+            body=$(cat <<EOF
+          Automatic merge of upstream release \`${target_tag}\` (\`${tag_commit}\`) into \`custom/main\` encountered conflicts and requires manual resolution.
+
+          ### Conflicting files
+          ${conflicts}
+
+          ### Local resolution steps
+          \`\`\`bash
+          git fetch origin custom/main && git fetch upstream --tags
+          git checkout -B ${sync_branch} origin/custom/main
+          git merge --no-ff ${target_tag}
+          # resolve conflicts, run tests, then push and open/update PR to custom/main
+          \`\`\`
+          EOF
+            )
+            existing_issue="$(gh issue list --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // ""')"
+            if [[ -n "$existing_issue" ]]; then
+              gh issue comment "$existing_issue" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+            {
+              echo "needs_verify=false"
+              echo "target_tag=${target_tag}"
+              echo "sync_branch=${sync_branch}"
+              echo "conflict=true"
+            } >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+          if ! git push --force-with-lease origin "HEAD:refs/heads/${sync_branch}" 2>/tmp/sync-push.err; then
+            cat /tmp/sync-push.err >&2
+            title="[Upstream Sync] Push blocked syncing ${target_tag} into custom/main"
+            body=$(cat <<EOF
+          Merge of upstream release \`${target_tag}\` (\`${tag_commit}\`) succeeded cleanly, but pushing \`${sync_branch}\` was rejected (usually because the upstream release modified \`.github/workflows/*\` and repo secret \`FORK_SYNC_TOKEN\` with \`repo\` + \`workflow\` scopes is not configured).
+
+          \`\`\`text
+          $(cat /tmp/sync-push.err)
+          \`\`\`
+          EOF
+            )
+            existing_issue="$(gh issue list --state open --search "\"${title}\" in:title" --json number --jq '.[0].number // ""')"
+            if [[ -n "$existing_issue" ]]; then
+              gh issue comment "$existing_issue" --body "$body"
+            else
+              gh issue create --title "$title" --body "$body"
+            fi
+            exit 1
+          fi
+
+          pr_title="chore(sync): merge upstream ${target_tag} into custom/main"
+          pr_body=$(cat <<EOF
+          Automated sync of upstream release **\`${target_tag}\`** (\`${tag_commit}\`) into \`custom/main\`.
+
+          - Base branch: \`custom/main\`
+          - Upstream release: https://github.com/Tencent/LoopForge/releases/tag/${target_tag}
+          - Auto-merge policy: merges automatically once verification checks pass, then builds and publishes \`ghcr.io/beanmr/loopforge:custom-${target_tag}\` and \`custom-latest\`.
+          EOF
+          )
+          pr_number="$(gh pr list --base custom/main --head "$sync_branch" --state open --json number --jq '.[0].number // ""')"
+          if [[ -z "$pr_number" ]]; then
+            pr_url="$(gh pr create --base custom/main --head "$sync_branch" --title "$pr_title" --body "$pr_body")"
+            pr_number="${pr_url##*/}"
+          else
+            gh pr edit "$pr_number" --title "$pr_title" --body "$pr_body"
+          fi
+
+          {
+            echo "needs_verify=true"
+            echo "target_tag=${target_tag}"
+            echo "sync_branch=${sync_branch}"
+            echo "pr_number=${pr_number}"
+            echo "conflict=false"
+          } >> "$GITHUB_OUTPUT"
+
+  verify:
+    needs: [sync]
+    if: ${{ needs.sync.outputs.needs_verify == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      REAL_BROWSER_TESTS: '^(TestMainBotBrowserStartsAndDrivesRunBrowser|TestBrowserStreamPushesFramesAndRunsCommands|TestRunnerStartsPanelBrowserInRunSandbox|TestBrowserAgentOperationsDriveRealChromium|TestBrowserScrollEndsOnASharpFrame)$'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ needs.sync.outputs.sync_branch }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Build and test chatbot frontend
+        run: bash scripts/build-chatbot.sh
+
+      - name: Run webtest UI suite
+        working-directory: webtest
+        run: npm ci --no-audit --no-fund && npm test
+
+      - name: Enable unprivileged user namespaces and bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -p=2 ./... -count=1 -timeout=600s -skip "$REAL_BROWSER_TESTS"
+
+      - name: Check public repository hygiene
+        run: python3 scripts/check-public.py
+
+  auto-merge:
+    needs: [sync, verify]
+    if: ${{ always() && needs.sync.outputs.needs_verify == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    outputs:
+      merged: ${{ steps.merge.outputs.merged }}
+    steps:
+      - name: Merge PR if verified, otherwise keep open and report
+        id: merge
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.FORK_SYNC_TOKEN || github.token }}
+          PR_NUMBER: ${{ needs.sync.outputs.pr_number }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+          TARGET_TAG: ${{ needs.sync.outputs.target_tag }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERIFY_RESULT" == "success" ]]; then
+            gh pr merge "$PR_NUMBER" --merge --delete-branch
+            echo "merged=true" >> "$GITHUB_OUTPUT"
+          else
+            gh pr comment "$PR_NUMBER" --body "Automated verification failed (\`verify=${VERIFY_RESULT}\`) while syncing upstream \`${TARGET_TAG}\`. PR is kept open for manual inspection."
+            echo "merged=false" >> "$GITHUB_OUTPUT"
+            exit 1
+          fi
+
+  publish-image:
+    needs: [sync, auto-merge]
+    if: ${{ needs.auto-merge.outputs.merged == 'true' }}
+    uses: ./.github/workflows/fork-custom-image.yml
+    with:
+      ref: custom/main
+      skip_tests: true
+    permissions:
+      actions: read
+      contents: read
+      packages: write

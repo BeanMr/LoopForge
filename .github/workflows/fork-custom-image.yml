@@ -1,0 +1,176 @@
+name: fork-custom-image
+
+on:
+  push:
+    branches:
+      - custom/main
+  workflow_dispatch:
+    inputs:
+      platforms:
+        description: "Target container platforms"
+        required: false
+        default: "linux/amd64,linux/arm64"
+        type: string
+      skip_tests:
+        description: "Skip verification tests (only for manual recovery)"
+        required: false
+        default: false
+        type: boolean
+  workflow_call:
+    inputs:
+      ref:
+        description: "Git ref to build (defaults to current workflow ref)"
+        required: false
+        default: "custom/main"
+        type: string
+      platforms:
+        description: "Target container platforms"
+        required: false
+        default: "linux/amd64,linux/arm64"
+        type: string
+      skip_tests:
+        description: "Skip tests when caller already verified the exact commit"
+        required: false
+        default: false
+        type: boolean
+    outputs:
+      image_digest:
+        description: "Published GHCR image digest"
+        value: ${{ jobs.publish.outputs.digest }}
+      base_tag:
+        description: "Upstream release tag ancestor"
+        value: ${{ jobs.publish.outputs.base_tag }}
+
+permissions:
+  actions: read
+  contents: read
+  packages: write
+
+concurrency:
+  group: fork-custom-image-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: ${{ !inputs.skip_tests }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    env:
+      REAL_BROWSER_TESTS: '^(TestMainBotBrowserStartsAndDrivesRunBrowser|TestBrowserStreamPushesFramesAndRunsCommands|TestRunnerStartsPanelBrowserInRunSandbox|TestBrowserAgentOperationsDriveRealChromium|TestBrowserScrollEndsOnASharpFrame)$'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-node@v7.1.0
+        with:
+          node-version: "22"
+
+      - name: Build and test chatbot frontend
+        run: bash scripts/build-chatbot.sh
+
+      - name: Run webtest UI suite
+        working-directory: webtest
+        run: npm ci --no-audit --no-fund && npm test
+
+      - name: Enable unprivileged user namespaces and bubblewrap
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo apt-get update && sudo apt-get install -y bubblewrap
+
+      - name: Run Go vet and unit tests
+        run: |
+          go vet ./...
+          go test -p=2 ./... -count=1 -timeout=600s -skip "$REAL_BROWSER_TESTS"
+
+      - name: Check public repository hygiene
+        run: python3 scripts/check-public.py
+
+  publish:
+    needs: [verify]
+    if: ${{ always() && (needs.verify.result == 'success' || needs.verify.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      base_tag: ${{ steps.meta.outputs.base_tag }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 0
+
+      - name: Compute Fork image metadata
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          base_tag="$(git describe --tags --abbrev=0 --match 'v[0-9]*.[0-9]*.[0-9]*' --exclude '*-*' HEAD 2>/dev/null || echo 'v0.0.0')"
+          base_version="${base_tag#v}"
+          sha="$(git rev-parse HEAD)"
+          short_sha="$(git rev-parse --short=12 HEAD)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          migrations_list="$(find migrations -maxdepth 1 -type f -name '*.sql' -exec basename {} \; | sort | paste -sd, -)"
+          {
+            echo "base_tag=${base_tag}"
+            echo "base_version=${base_version}"
+            echo "sha=${sha}"
+            echo "short_sha=${short_sha}"
+            echo "image=${image}"
+            echo "build_date=$(date -u +%F)"
+            echo "migrations_list=${migrations_list}"
+            echo "browser_image=ghcr.io/tencent/loopforge:browser-${base_version}"
+          } >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+
+      - uses: docker/setup-buildx-action@v4
+
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push Fork platform image
+        id: push
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: ${{ inputs.platforms || 'linux/amd64,linux/arm64' }}
+          push: true
+          build-args: |
+            LOOPFORGE_COMMIT=${{ steps.meta.outputs.sha }}
+            LOOPFORGE_RELEASE_VERSION=${{ steps.meta.outputs.base_tag }}-custom.${{ steps.meta.outputs.short_sha }}
+            LOOPFORGE_BUILD_DATE=${{ steps.meta.outputs.build_date }}
+            LOOPFORGE_BROWSER_RELEASE_IMAGE=${{ steps.meta.outputs.browser_image }}
+          tags: |
+            ${{ steps.meta.outputs.image }}:custom-${{ steps.meta.outputs.base_tag }}
+            ${{ steps.meta.outputs.image }}:custom-latest
+            ${{ steps.meta.outputs.image }}:custom-sha-${{ steps.meta.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ steps.meta.outputs.sha }}
+            io.loopforge.base-tag=${{ steps.meta.outputs.base_tag }}
+            io.loopforge.fork-commit=${{ steps.meta.outputs.sha }}
+            io.loopforge.migrations-list=${{ steps.meta.outputs.migrations_list }}
+          cache-from: type=gha,scope=fork-custom-image
+          cache-to: type=gha,scope=fork-custom-image,mode=max
+
+      - name: Smoke-test published Fork image by digest
+        env:
+          LOOPFORGE_IMAGE: ${{ steps.meta.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          ./start.sh -d
+          curl -fsS http://127.0.0.1:8090/api/health
+          docker image inspect --format '{{index .Config.Labels "io.loopforge.base-tag"}} {{index .Config.Labels "io.loopforge.migrations-list"}}' "$LOOPFORGE_IMAGE"
+
+      - if: failure()
+        run: docker compose logs platform | tail -200
