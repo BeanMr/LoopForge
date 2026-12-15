@@ -99,38 +99,61 @@ func antigravityUsesFileStorage() bool {
 	return false
 }
 
-func readAntigravityRunnerLogin() ([]byte, func([]byte) error, error) {
-	if antigravityUsesFileStorage() {
-		home, err := os.UserHomeDir()
-		if err != nil {
-			return nil, nil, err
-		}
-		dir := filepath.Join(home, ".gemini", "antigravity-cli")
-		original, err := readRunnerLoginFile(dir, antigravityTokenFile)
-		if err != nil {
-			return nil, nil, err
-		}
-		if _, err := parseAntigravityLogin(original); err != nil {
-			return nil, nil, err
-		}
-		return original, func(refreshed []byte) error {
-			if bytes.Equal(original, refreshed) {
-				return nil
-			}
-			if !sameAntigravityLogin(original, refreshed) {
-				return fmt.Errorf("refreshed Antigravity login belongs to a different account")
-			}
-			if current, err := readRunnerLoginFile(dir, antigravityTokenFile); err != nil || !bytes.Equal(current, original) {
-				return nil
-			}
-			canonical, err := canonicalAntigravityRefresh(original, refreshed)
-			if err != nil || canonical == nil {
-				return err
-			}
-			return replaceRunnerLoginFile(dir, antigravityTokenFile, original, canonical)
-		}, nil
+func readAntigravityFileLogin() ([]byte, func([]byte) error, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, nil, err
 	}
-	return antigravityKeyringLogin(readAntigravityKeyring, writeAntigravityKeyring)
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	original, err := readRunnerLoginFile(dir, antigravityTokenFile)
+	if err != nil {
+		return nil, nil, err
+	}
+	if _, err := parseAntigravityLogin(original); err != nil {
+		return nil, nil, err
+	}
+	return original, func(refreshed []byte) error {
+		if bytes.Equal(original, refreshed) {
+			return nil
+		}
+		if !sameAntigravityLogin(original, refreshed) {
+			return fmt.Errorf("refreshed Antigravity login belongs to a different account")
+		}
+		if current, err := readRunnerLoginFile(dir, antigravityTokenFile); err != nil || !bytes.Equal(current, original) {
+			return nil
+		}
+		canonical, err := canonicalAntigravityRefresh(original, refreshed)
+		if err != nil || canonical == nil {
+			return err
+		}
+		return replaceRunnerLoginFile(dir, antigravityTokenFile, original, canonical)
+	}, nil
+}
+
+func readAntigravityRunnerLogin() ([]byte, func([]byte) error, error) {
+	return resolveAntigravityRunnerLogin(antigravityUsesFileStorage(), readAntigravityKeyring, writeAntigravityKeyring, readAntigravityFileLogin)
+}
+
+func resolveAntigravityRunnerLogin(
+	preferFile bool,
+	readKeyring func() (string, error),
+	writeKeyring func(string) error,
+	readFile func() ([]byte, func([]byte) error, error),
+) ([]byte, func([]byte) error, error) {
+	if preferFile {
+		return readFile()
+	}
+	original, keep, err := antigravityKeyringLogin(readKeyring, writeKeyring)
+	if err == nil {
+		return original, keep, nil
+	}
+	// Newer Antigravity CLI versions store OAuth tokens in file storage even on
+	// desktop hosts (e.g. unified session storage). Fall back to the file store
+	// when no valid OS keyring item is present.
+	if fileOrig, fileKeep, fileErr := readFile(); fileErr == nil {
+		return fileOrig, fileKeep, nil
+	}
+	return nil, nil, err
 }
 
 // The injectable store keeps tests away from the user's real OS credentials.

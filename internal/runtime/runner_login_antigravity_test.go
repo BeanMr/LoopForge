@@ -52,6 +52,30 @@ func TestAntigravityIdentityFailureKeepsHost(t *testing.T) {
 	}
 }
 
+func TestAntigravityDesktopFallsBackToFileStorageWhenKeyringMissing(t *testing.T) {
+	source := agyFileLoginFixture(t)
+	t.Setenv("SSH_CONNECTION", "")
+	original, keep, err := resolveAntigravityRunnerLogin(
+		false,
+		func() (string, error) { return "", errors.New("keychain item not found") },
+		func(string) error { t.Fatal("must not write missing keyring"); return nil },
+		readAntigravityFileLogin,
+	)
+	if err != nil {
+		t.Fatalf("expected file fallback, got error: %v", err)
+	}
+	if !sameAgyFixtureJSON(original, []byte(agyOriginalLogin)) {
+		t.Fatalf("unexpected fallback payload: %s", string(original))
+	}
+	if err := keep([]byte(agyRefreshedLogin)); err != nil {
+		t.Fatalf("file fallback refresh failed: %v", err)
+	}
+	updated, err := os.ReadFile(source)
+	if err != nil || !sameAgyFixtureJSON(updated, []byte(agyRefreshedLogin)) {
+		t.Fatalf("refreshed token not written back to file: %v %s", err, string(updated))
+	}
+}
+
 type agyIdentityFixtureTransport func(*http.Request) (*http.Response, error)
 
 func (f agyIdentityFixtureTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
