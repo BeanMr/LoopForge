@@ -18,6 +18,7 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 source scripts/docker-access.sh
+source scripts/ghcr-mirror.sh
 
 DRY_RUN=0
 FORCE=0
@@ -85,6 +86,20 @@ compose() {
   docker_access compose --profile platform "$@"
 }
 
+query_active_runs() {
+  local mysql_cid
+  mysql_cid="$(compose ps -q mysql 2>/dev/null || true)"
+  [[ -n "$mysql_cid" ]] || { echo "error"; return 0; }
+  docker_access exec "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --batch --skip-column-names -u loopforge loopforge -e "SELECT COUNT(*) FROM runs WHERE status IN (\"running\", \"queued\");"' 2>/dev/null | tr -d '[:space:]' || echo "error"
+}
+
+dump_mysql_backup() {
+  local mysql_cid
+  mysql_cid="$(compose ps -q mysql 2>/dev/null || true)"
+  [[ -n "$mysql_cid" ]] || return 1
+  docker_access exec "$mysql_cid" sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob -u loopforge loopforge'
+}
+
 # Resolve currently running platform container and its image ID/digest.
 platform_cid="$(compose ps -q platform 2>/dev/null || true)"
 running_image_id=""
@@ -108,7 +123,7 @@ fi
 log "Candidate image differs from running container (target=$TARGET_IMAGE remote_digest=${remote_digest:-unknown})."
 
 # Check active runs in MySQL BEFORE pulling or touching containers.
-active_runs="$(compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --batch --skip-column-names -u loopforge loopforge -e "SELECT COUNT(*) FROM runs WHERE status IN (\"running\", \"queued\");"' 2>/dev/null | tr -d '[:space:]' || echo "error")"
+active_runs="$(query_active_runs)"
 if [[ "$active_runs" == "error" ]]; then
   log "ERROR: failed to query active runs from MySQL; aborting upgrade."
   exit 1
@@ -125,7 +140,9 @@ fi
 
 # Pull candidate image while current platform container stays up.
 log "Pulling candidate image $TARGET_IMAGE ..."
-docker_access pull --quiet "$TARGET_IMAGE" >/dev/null
+if ! mirror_published_ghcr always "$TARGET_IMAGE"; then
+  docker_access pull --quiet "$TARGET_IMAGE" >/dev/null
+fi
 candidate_image_id="$(docker_access image inspect --format '{{.Id}}' "$TARGET_IMAGE")"
 if [[ -n "$running_image_id" && "$candidate_image_id" == "$running_image_id" ]]; then
   log "Pulled image ID matches running container ($candidate_image_id); no restart needed."
@@ -162,7 +179,7 @@ PY
 fi
 
 # Re-check active runs right before backup and restart.
-active_runs="$(compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --batch --skip-column-names -u loopforge loopforge -e "SELECT COUNT(*) FROM runs WHERE status IN (\"running\", \"queued\");"' 2>/dev/null | tr -d '[:space:]' || echo "error")"
+active_runs="$(query_active_runs)"
 if [[ "$active_runs" != "0" && "$FORCE" != "1" ]]; then
   log "Deferred upgrade right before restart: $active_runs active run(s) started."
   exit 0
@@ -174,8 +191,7 @@ backup_file=".local/backups/loopforge-${backup_ts}.sql.gz"
 log "Backing up MySQL to $backup_file ..."
 (
   umask 077
-  compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" exec mysqldump --single-transaction --quick --no-tablespaces --set-gtid-purged=OFF --hex-blob -u loopforge loopforge' \
-    | gzip -c > "${backup_file}.partial"
+  dump_mysql_backup | gzip -c > "${backup_file}.partial"
   mv "${backup_file}.partial" "$backup_file"
 )
 while IFS= read -r old_backup; do
