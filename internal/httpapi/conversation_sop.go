@@ -37,7 +37,7 @@ func requestConversation(d *deps, r *http.Request, userID int64, projectID strin
 		return domain.AssistantSession{}, false
 	}
 	session, ok := d.repo.AssistantSession(assistantStorageOwner(d.repo, id, userID), id)
-	if !ok || session.Shared || session.RunID != "" || session.ProjectID != projectID {
+	if !ok || session.Shared || session.Source == domain.AssistantSourceScheduled || assistantSessionOriginFrom(r.Context()).Source == domain.AssistantSourceScheduled || session.RunID != "" || session.ProjectID != projectID {
 		return domain.AssistantSession{}, false
 	}
 	return session, true

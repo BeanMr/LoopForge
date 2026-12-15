@@ -128,3 +128,21 @@ func TestClaudeCodeEndpointOnlyDisablesToolSearchForDeepSeek(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeCodeEndpointDefaultsToolSearchOffForCustomGateway(t *testing.T) {
+	for _, tt := range []struct {
+		baseURL, wantURL, wantToolSearch, wantDisableBetas string
+	}{
+		{"https://proxy.example.net", "https://proxy.example.net", "false", ""},
+		{"https://gateway.example/anthropic", "https://gateway.example/anthropic", "false", ""},
+		{"", "https://api.anthropic.com", "", ""},
+		{"https://api.anthropic.com", "https://api.anthropic.com", "", ""},
+		{"https://api.deepseek.com/anthropic", "https://api.deepseek.com/anthropic", "false", "1"},
+	} {
+		env := map[string]string{}
+		BindClaudeCodeEndpoint(env, tt.baseURL)
+		if env["ANTHROPIC_BASE_URL"] != tt.wantURL || env["ENABLE_TOOL_SEARCH"] != tt.wantToolSearch || env["CLAUDE_CODE_DISABLE_EXPERIMENTAL_BETAS"] != tt.wantDisableBetas {
+			t.Errorf("base URL %q configured incorrectly: %v", tt.baseURL, env)
+		}
+	}
+}

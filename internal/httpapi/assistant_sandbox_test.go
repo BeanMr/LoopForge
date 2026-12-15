@@ -483,6 +483,42 @@ func TestDispatchFromConversationLinksIssue(t *testing.T) {
 	}
 }
 
+func TestScheduledConversationDispatchDoesNotBorrowWorkspaceOrLinkIssue(t *testing.T) {
+	h, user, _ := chatSandboxFixture(t)
+	wsRun := domain.Run{
+		ID:               "scheduled-ws-run",
+		Kind:             domain.RunKindWorkspace,
+		WorkflowID:       domain.ConversationWorkspaceWorkflowID,
+		Status:           "waiting",
+		ExecutionContext: domain.TelemetryContext{ProjectID: "workbench", ResponsibleUserID: user.ID},
+	}
+	if err := h.repo.PutRun(wsRun); err != nil {
+		t.Fatal(err)
+	}
+	scheduled := domain.AssistantSession{
+		ID:                 "scheduled-chat",
+		UserID:             user.ID,
+		ProjectID:          "workbench",
+		Source:             domain.AssistantSourceScheduled,
+		TaskID:             "monitor-job",
+		WorkspaceRunID:     wsRun.ID,
+		OwnWorkspaceRunIDs: []string{wsRun.ID},
+	}
+	if err := h.repo.PutAssistantSession(user.ID, scheduled); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("POST", "/api/issues/dispatched/dispatch", nil)
+	req.Header.Set(chatSessionHeader, scheduled.ID)
+
+	if got := dispatchConversationWorkspace(h.deps, req, user.ID, "workbench"); got != "" {
+		t.Fatalf("scheduled dispatch borrowed workspace %q, want empty", got)
+	}
+	linkDispatchingConversation(h.deps, req, user.ID, domain.Issue{ID: "dispatched", ProjectID: "workbench", Title: "x"})
+	if stored, _ := h.repo.AssistantSession(user.ID, scheduled.ID); stored.IssueID != "" {
+		t.Fatalf("scheduled dispatch linked issue %q, want empty", stored.IssueID)
+	}
+}
+
 func TestOpeningSOPWorkspaceOnlyHandsOffWhenStopped(t *testing.T) {
 	for _, stopped := range []bool{false, true} {
 		t.Run(fmt.Sprint(stopped), func(t *testing.T) {
