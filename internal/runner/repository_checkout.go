@@ -72,17 +72,16 @@ func checkoutRepositoryForPreparation(ctx context.Context, workspace string, rep
 		// needs the local branch, because the remote copy is the one we pushed.
 		return checkoutCreatedRepositoryBranch(ctx, workspace, repository)
 	}
-	// When a dynamic-repository run upgrades a read-only discovery checkout to
-	// writable with a work branch, switch cleanly from the base branch onto it.
-	if workBranch := strings.TrimSpace(repository.WorkBranch); workBranch != "" && workBranch != strings.TrimSpace(repository.Ref) {
+	// When a dynamic-repository run upgrades a clean read-only discovery checkout
+	// sitting on its base branch to writable for the first time, create/track the
+	// newly assigned work branch without disturbing pre-existing local branches.
+	if workBranch, baseRef := strings.TrimSpace(repository.WorkBranch), strings.TrimSpace(repository.Ref); workBranch != "" && baseRef != "" && workBranch != baseRef {
 		current, _ := gitwork.C(ctx, workspace, "branch", "--show-current")
-		if strings.TrimSpace(current) != workBranch {
+		status, statusErr := gitwork.C(ctx, workspace, "status", "--porcelain=v1")
+		_, localWorkBranchExists := gitwork.RevParse(ctx, workspace, "refs/heads/"+workBranch)
+		if strings.TrimSpace(current) == baseRef && statusErr == nil && strings.TrimSpace(status) == "" && !localWorkBranchExists {
 			repoCtx := repositoryGitContext(ctx, *repository)
-			if _, ok := gitwork.RevParse(repoCtx, workspace, "refs/heads/"+workBranch); ok {
-				if _, err := gitwork.C(repoCtx, workspace, "checkout", "--quiet", workBranch); err != nil {
-					return fmt.Errorf("git checkout work branch %s: %w", workBranch, err)
-				}
-			} else if _, err := gitwork.C(repoCtx, workspace, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+workBranch); err == nil {
+			if _, err := gitwork.C(repoCtx, workspace, "show-ref", "--verify", "--quiet", "refs/remotes/origin/"+workBranch); err == nil {
 				if _, err := gitwork.C(repoCtx, workspace, "checkout", "--quiet", "-b", workBranch, "--track", "origin/"+workBranch); err != nil {
 					return fmt.Errorf("git checkout remote work branch %s: %w", workBranch, err)
 				}

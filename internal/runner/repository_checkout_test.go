@@ -223,6 +223,26 @@ func TestPreparationRefreshPreservesLocalChangesAndCommits(t *testing.T) {
 	}
 }
 
+func TestCheckoutUpgradesCleanDiscoveryCheckoutToWorkBranch(t *testing.T) {
+	remote, workspace := bareRemoteWithBaseline(t), t.TempDir()
+	// Step 1: provisional discovery checkout (read-only on base ref, no work branch).
+	discovery := &domain.RunnerInvocation{Repositories: []domain.RunnerRepository{{CloneURL: remote, Ref: "master"}}}
+	if err := checkoutInvocationRepositories(context.Background(), workspace, discovery); err != nil {
+		t.Fatal(err)
+	}
+	if cur := runGitT(t, workspace, "branch", "--show-current"); cur != "master" {
+		t.Fatalf("discovery branch = %q, want master", cur)
+	}
+	// Step 2: upgraded to writable after approval freeze.
+	frozen := &domain.RunnerInvocation{Repositories: []domain.RunnerRepository{{CloneURL: remote, Ref: "master", WorkBranch: "feature/dynamic-48"}}}
+	if err := checkoutInvocationRepositories(context.Background(), workspace, frozen); err != nil {
+		t.Fatal(err)
+	}
+	if cur := runGitT(t, workspace, "branch", "--show-current"); cur != "feature/dynamic-48" {
+		t.Fatalf("upgraded branch = %q, want feature/dynamic-48", cur)
+	}
+}
+
 func TestPreparationRefreshKeepsCheckoutWhenCloneFails(t *testing.T) {
 	remote, workspace := bareRemoteWithBaseline(t), t.TempDir()
 	inv := &domain.RunnerInvocation{Repositories: []domain.RunnerRepository{{CloneURL: remote, Ref: "master"}}}
