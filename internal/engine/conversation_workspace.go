@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"agentflow/internal/domain"
@@ -414,53 +416,111 @@ func (e *Engine) noteConversationWorkspaceRebound(id, message string) {
 	})
 }
 
+// uncheckpointableWorktreeGraceFailures preserves the initial retry backoff
+// window for succeeded runs that fail checkpointing due to external Git
+// worktree metadata so users can inspect or fix the checkout before automatic
+// cleanup drops the unarchiveable workspace.
+const uncheckpointableWorktreeGraceFailures = 3
+
+func isUncheckpointableLimitError(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := err.Error()
+	return strings.Contains(msg, "workspace checkpoint exceeds size limit") ||
+		strings.Contains(msg, "workspace checkpoint exceeds expanded size limit") ||
+		strings.Contains(msg, "workspace checkpoint exceeds file count limit")
+}
+
+func isExternalWorktreeCheckpointError(err error) bool {
+	if err == nil {
+		return false
+	}
+	return strings.Contains(err.Error(), "external Git worktree metadata cannot be checkpointed")
+}
+
+// canSkipUncheckpointableCleanup reports whether a terminal SOP run may bypass
+// checkpoint persistence after hitting a deterministic, non-retryable archive
+// rejection (oversized checkout or external Git worktree metadata).
+// Conversation workspaces, active follow-up sessions, and non-terminal runs
+// (including waiting) are never allowed to skip checkpoint persistence.
+func canSkipUncheckpointableCleanup(run domain.Run, meta repo.WorkspaceCheckpoint, err error) bool {
+	if err == nil || run.IsWorkspace() || run.WorkflowID == domain.FreeCollaborationWorkflowID || meta.FollowUp {
+		return false
+	}
+	limitErr := isUncheckpointableLimitError(err)
+	worktreeErr := isExternalWorktreeCheckpointError(err)
+	if !limitErr && !worktreeErr {
+		return false
+	}
+	switch run.Status {
+	case "cancelled", "failed":
+		return true
+	case "succeeded":
+		return limitErr || meta.SaveFailures >= uncheckpointableWorktreeGraceFailures
+	default:
+		return false
+	}
+}
+
 // claimIdleConversationWorkspace returns managed=true even on save failure, so
 // legacy immediate cleanup can never delete files that were not persisted.
 func (e *Engine) claimIdleConversationWorkspace(run domain.Run, now time.Time) (managed, claimed bool, release func(), err error) {
+	managed, claimed, _, release, err = e.claimIdleConversationWorkspaceForCleanup(run, now)
+	return managed, claimed, release, err
+}
+
+func (e *Engine) claimIdleConversationWorkspaceForCleanup(run domain.Run, now time.Time) (managed, claimed, skippedCheckpoint bool, release func(), err error) {
 	if sharesWorkspace(run) {
-		return false, false, nil, nil
+		return false, false, false, nil, nil
 	}
 	sopIdleReclaim := idleSOPStatus(run)
 	if !run.IsWorkspace() && (run.Status == "failed" || run.Status == "waiting") && !sopIdleReclaim {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	meta, exists := e.repo.WorkspaceCheckpoint(run.ID)
 	if !exists && !run.IsWorkspace() && !sopIdleReclaim && run.Status != "succeeded" && run.Status != "cancelled" {
-		return false, false, nil, nil
+		return false, false, false, nil, nil
 	}
 	if !run.WorkspaceCleanedAt.IsZero() {
-		return false, false, nil, nil
+		return false, false, false, nil, nil
 	}
 	// Recent edits and save backoff take precedence over a maintenance lease.
 	idleSinceBeforeLease := run.UpdatedAt
 	if exists && meta.LastUsedAt.After(idleSinceBeforeLease) {
 		idleSinceBeforeLease = meta.LastUsedAt
 	}
+	bypassBackoff := exists && meta.Error != "" && canSkipUncheckpointableCleanup(run, meta, errors.New(meta.Error))
 	if sopIdleReclaim && (idleSinceBeforeLease.IsZero() || now.Before(idleSinceBeforeLease.Add(ConversationWorkspaceIdleTimeout())) || now.Before(run.WorkspaceCleanupNotBefore)) ||
-		meta.SaveRetryAt != nil && now.Before(*meta.SaveRetryAt) {
-		return true, false, nil, nil
+		meta.SaveRetryAt != nil && now.Before(*meta.SaveRetryAt) && !bypassBackoff {
+		return true, false, false, nil, nil
 	}
 	released := exists && meta.Released()
 	retryDue := meta.SaveRetryAt != nil
 	if exists && meta.FollowUp && !retryDue && !released && now.Before(idleSinceBeforeLease.Add(ConversationWorkspaceIdleTimeout())) {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	if run.IsWorkspace() {
 		busy, err := e.repo.HasWorkspaceSOPRuns(run.ID, "running", "queued", "waiting")
 		if err != nil || busy {
-			return true, false, nil, err
+			return true, false, false, nil, err
 		}
 	}
 	if !e.conversationWorkspaceIdle(run) || e.conversationGenerationRunning(run) {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	cleanupHeld := now.Before(run.WorkspaceCleanupNotBefore)
 	if cleanupHeld && !heldWorkspaceCheckpointNeedsSave(meta, idleSinceBeforeLease, now) {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
-	token, err := e.repo.BeginWorkspaceCheckpointSave(run.ID, now)
+	var token string
+	if bypassBackoff {
+		token, err = e.repo.BeginWorkspaceCheckpointSaveIgnoringBackoff(run.ID, now)
+	} else {
+		token, err = e.repo.BeginWorkspaceCheckpointSave(run.ID, now)
+	}
 	if err != nil {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	meta, _ = e.repo.WorkspaceCheckpoint(run.ID)
 	idleSince := meta.LastUsedAt
@@ -475,7 +535,7 @@ func (e *Engine) claimIdleConversationWorkspace(run domain.Run, now time.Time) (
 	if run.IsWorkspace() && !meta.FollowUp {
 		if err := e.repo.MarkWorkspaceFollowUp(run.ID, token, idleSince); err != nil {
 			_ = e.repo.FinishWorkspaceCheckpointSave(run.ID, token, idleSince, now, err.Error())
-			return true, false, nil, err
+			return true, false, false, nil, err
 		}
 		meta.FollowUp = true
 	}
@@ -496,7 +556,7 @@ func (e *Engine) claimIdleConversationWorkspace(run domain.Run, now time.Time) (
 		current, err := e.repo.RunWithNodes(run.ID)
 		if err != nil || current.ID == "" || current.Revision != run.Revision || !current.WorkspaceCleanedAt.IsZero() ||
 			now.Before(idleSince.Add(ConversationWorkspaceIdleTimeout())) || !e.conversationWorkspaceIdle(current) {
-			return true, false, nil, nil
+			return true, false, false, nil, nil
 		}
 	}
 	readyToReclaim := !cleanupHeld && (!meta.FollowUp || released || !now.Before(idleSince.Add(ConversationWorkspaceIdleTimeout())))
@@ -510,22 +570,37 @@ func (e *Engine) claimIdleConversationWorkspace(run domain.Run, now time.Time) (
 		ctx = WithConversationWorkspaceToken(ctx, token, run.ID)
 		captureErr := e.saveConversationWorkspace(ctx, run, token)
 		if captureErr != nil {
+			if readyToReclaim && canSkipUncheckpointableCleanup(run, meta, captureErr) {
+				if sopIdleReclaim && !e.conversationWorkspaceIdle(run) {
+					return true, false, false, nil, nil
+				}
+				claimed, err = e.repo.ClaimUncheckpointableWorkspaceCleanup(run.ID, token, run.Revision, now, captureErr.Error())
+				if claimed {
+					log.Printf("skip uncheckpointable workspace archive %s (%s): %v", run.ID, run.Status, captureErr)
+					release = finish
+					return true, true, true, release, nil
+				}
+				if err != nil {
+					saveError = err.Error()
+				}
+				return true, false, false, nil, err
+			}
 			saveError = captureErr.Error()
-			return true, false, nil, captureErr
+			return true, false, false, nil, captureErr
 		}
 	}
 	if !readyToReclaim {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	if sopIdleReclaim && !e.conversationWorkspaceIdle(run) {
-		return true, false, nil, nil
+		return true, false, false, nil, nil
 	}
 	// Revision and node checks serialize the deletion claim against LOOP or group dispatch.
 	claimed, err = e.repo.ClaimCheckpointWorkspaceCleanup(run.ID, token, run.Revision, now)
 	if claimed {
 		release = finish
 	}
-	return true, claimed, release, err
+	return true, claimed, false, release, err
 }
 
 // Preserve the first checkpoint after release or idle expiry, even while
