@@ -568,7 +568,11 @@ func (e *Engine) claimIdleConversationWorkspaceForCleanup(run domain.Run, now ti
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 		defer cancel()
 		ctx = WithConversationWorkspaceToken(ctx, token, run.ID)
-		captureErr := e.saveConversationWorkspace(ctx, run, token)
+		var previous *repo.WorkspaceCheckpoint
+		if readyToReclaim && meta.SavedAt != nil && meta.SHA256 != "" {
+			previous = &meta
+		}
+		captureErr := e.saveConversationWorkspace(ctx, run, token, previous)
 		if captureErr != nil {
 			if readyToReclaim && canSkipUncheckpointableCleanup(run, meta, captureErr) {
 				if sopIdleReclaim && !e.conversationWorkspaceIdle(run) {
