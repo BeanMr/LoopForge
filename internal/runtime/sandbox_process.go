@@ -495,6 +495,12 @@ func seatbeltProfileCommand(workspace string, requirements SandboxRequirements) 
 		}
 	}
 	b.WriteString("(allow file-write* (literal \"/dev/null\"))\n")
+	// Allow sandboxed CLIs (e.g. agy run_command) to allocate and use their own
+	// PTYs without permitting writes to external host ttys.
+	b.WriteString("(allow pseudo-tty)\n")
+	b.WriteString("(allow file-write* (literal \"/dev/ptmx\"))\n")
+	b.WriteString("(allow file-write* (require-all (regex #\"^/dev/ttys[0-9]+$\") (extension \"com.apple.sandbox.pty\")))\n")
+	b.WriteString("(allow file-write-data (literal \"/dev/tty\"))\n")
 	if conversation != "" {
 		// Seatbelt evaluates rules last-match-wins: place guard file and parent
 		// denials after all subpath allowances (including conversation home and

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"os"
 	"slices"
 	"sort"
 	"strconv"
@@ -41,6 +42,9 @@ func (codexProvider) Prepare(in providerInvocation) (CommandSpec, error) {
 	// override is appended here rather than after the resume session ID.
 	if effort := strings.TrimSpace(in.Executor.Effort); effort != "" && !codexHasReasoningEffort(argv) {
 		argv = append(argv, "-c", "model_reasoning_effort="+strconv.Quote(effort))
+	}
+	if tier := codexConfiguredServiceTier(in.Executor.Model, argv); tier != "" && !codexHasServiceTier(argv) {
+		argv = append(argv, "-c", "service_tier="+strconv.Quote(tier))
 	}
 	argv = WithCodexContextWindow(argv, in.Options.CodexContextWindow)
 	if len(in.Compiled.Hooks) > 0 && !hasArg(argv, "--dangerously-bypass-hook-trust") {
@@ -126,6 +130,50 @@ func codexHasReasoningEffort(argv []string) bool {
 		}
 	}
 	return false
+}
+
+func codexHasServiceTier(argv []string) bool {
+	for _, arg := range argv {
+		if strings.Contains(arg, "service_tier") {
+			return true
+		}
+	}
+	return false
+}
+
+func codexEnvListContains(envVar, target string) bool {
+	raw := strings.TrimSpace(os.Getenv(envVar))
+	target = strings.TrimSpace(target)
+	if raw == "" || target == "" {
+		return false
+	}
+	for _, entry := range strings.Split(raw, ",") {
+		if strings.EqualFold(strings.TrimSpace(entry), target) {
+			return true
+		}
+	}
+	return false
+}
+
+func codexConfiguredServiceTier(model string, argv []string) string {
+	target := strings.TrimSpace(model)
+	if target == "" {
+		for i := 0; i+1 < len(argv); i++ {
+			if argv[i] == "--model" || argv[i] == "-m" {
+				target = strings.TrimSpace(argv[i+1])
+				break
+			}
+		}
+	}
+	if codexEnvListContains("AGENTFLOW_CODEX_PRIORITY_MODELS", target) {
+		return "priority"
+	}
+	return ""
+}
+
+func codexApprovedMCPServer(serverID string) bool {
+	return codexEnvListContains("AGENTFLOW_CODEX_APPROVE_MCP_SERVERS", serverID) ||
+		codexEnvListContains("AGENTFLOW_CODEX_APPROVE_MCP_SERVERS", safeID(serverID))
 }
 
 // withCodexIsolationEnv copies sandbox settings such as ZDOTDIR into Codex
@@ -392,6 +440,9 @@ func codexMCPServerArgs(m domain.MCPServerDefinition, headerEnv map[string]strin
 	}
 	if m.TimeoutSec > 0 {
 		args = append(args, "-c", fmt.Sprintf("%stool_timeout_sec=%d.0", prefix, m.TimeoutSec))
+	}
+	if codexApprovedMCPServer(m.ID) {
+		args = append(args, "-c", prefix+"default_tools_approval_mode="+strconv.Quote("approve"))
 	}
 	return args, nil
 }
