@@ -985,24 +985,44 @@ function inferArtifactOutputMediaType(path, current){
   if(p.endsWith('.md')||p.endsWith('.markdown'))return 'text/markdown';
   return current||'text/markdown';
 }
+function isHTMLArtifactContract(a){
+  const cur=String(a?.mediaType||'').split(';')[0].trim().toLowerCase();
+  const path=String(a?.path||'').trim().toLowerCase();
+  return cur==='text/html'||path.endsWith('.html')||path.endsWith('.htm');
+}
 function artifactMediaTypeSelectHTML(mediaType){
   const cur=String(mediaType||'text/markdown').split(';')[0].trim().toLowerCase();
   return `<select data-ak="mediaType"><option value="text/markdown" ${cur!=='application/json'&&cur!=='text/html'?'selected':''}>Markdown</option><option value="text/html" ${cur==='text/html'?'selected':''}>HTML 原型</option><option value="application/json" ${cur==='application/json'?'selected':''}>JSON</option></select>`;
 }
 function artifactRowsHTML(n){
-  return (n.artifactOutputs||[]).map((a,i)=>`<article class="artifact-card" data-artifact-row="${i}">
+  return (n.artifactOutputs||[]).map((a,i)=>{
+    const isHtml=isHTMLArtifactContract(a);
+    return `<article class="artifact-card" data-artifact-row="${i}">
       <header><input data-ak="name" value="${escapeHTML(a.name||'')}" placeholder="产物名称，如 checkers-report"><button type="button" data-remove-artifact="${i}" title="删除产物" aria-label="删除产物">${flowPalette.icon('x',12)}</button></header>
       <label>写入路径</label>
       <input data-ak="path" value="${escapeHTML(a.path||'')}" placeholder="相对路径，如 checkers-report.md 或 prototype.html">
       <footer>${artifactMediaTypeSelectHTML(a.mediaType)}
-        <label class="toggle-mini"><input type="checkbox" data-ak="required" ${a.required?'checked':''}> 必需</label></footer>
-    </article>`).join('')||'<p class="empty-inline">还没有产物。点下面添加一项即可。</p>';
+        <label class="toggle-mini"><input type="checkbox" data-ak="required" ${a.required?'checked':''}> 必需</label>
+        <label class="toggle-mini" data-inline-expand-wrap ${isHtml?'':'hidden'}><input type="checkbox" data-ak="inlineExpand" ${isHtml&&a.inlineExpand?'checked':''}> 审批默认展开</label></footer>
+    </article>`;
+  }).join('')||'<p class="empty-inline">还没有产物。点下面添加一项即可。</p>';
+}
+function syncArtifactInlineExpandControl(row, art){
+  const wrap=row.querySelector('[data-inline-expand-wrap]');
+  if(!wrap)return;
+  const isHtml=isHTMLArtifactContract(art);
+  wrap.hidden=!isHtml;
+  const box=wrap.querySelector('input[data-ak="inlineExpand"]');
+  if(!isHtml){
+    art.inlineExpand=false;
+    if(box)box.checked=false;
+  }
 }
 function bindArtifactRows(host,n){
   const box=host.querySelector('#artifactContractRows');if(!box)return;
   box.querySelectorAll('[data-artifact-row]').forEach(row=>row.querySelectorAll('[data-ak]').forEach(el=>el.oninput=el.onchange=()=>{
     const art=n.artifactOutputs[Number(row.dataset.artifactRow)];
-    const value=el.dataset.ak==='required'?el.checked:el.value;
+    const value=(el.dataset.ak==='required'||el.dataset.ak==='inlineExpand')?el.checked:el.value;
     art[el.dataset.ak]=value;
     if(el.dataset.ak==='path'){
       const inferred=inferArtifactOutputMediaType(value, art.mediaType);
@@ -1012,6 +1032,7 @@ function bindArtifactRows(host,n){
         if(sel)sel.value=inferred;
       }
     }
+    if(el.dataset.ak==='path'||el.dataset.ak==='mediaType')syncArtifactInlineExpandControl(row, art);
     dirty();
   }));
   box.querySelectorAll('[data-remove-artifact]').forEach(el=>el.onclick=()=>{
@@ -1149,12 +1170,15 @@ function syncAgentGovernanceDraft(host,d){
 function renderAgentArtifactEditors(d){
   const host=$('#agentArtifactPanel');if(!host)return;
   const arts=d.artifactOutputs||[];
-  host.innerHTML=arts.length?arts.map((a,i)=>`<article class="as-artifact" data-artifact-row="${i}"><div class="as-artifact-head"><span class="as-file-icon">📄</span><input data-ak="name" value="${escapeHTML(a.name||'')}" placeholder="给文件起个名字，例如 根因报告 或 交互原型"><button type="button" data-remove-artifact="${i}" title="删除">×</button></div><label>写到哪个文件</label><input data-ak="path" type="text" value="${escapeHTML(a.path||'')}" placeholder="fix-plan.md 或 prototype.html"><div class="as-artifact-foot">${artifactMediaTypeSelectHTML(a.mediaType)}<label><input type="checkbox" data-ak="required" ${a.required?'checked':''}> 必须交</label></div></article>`).join(''):'<div class="as-empty">还没有要交的文件。一般至少加一份结论，比如 <code>fix-plan.md</code> 或 <code>prototype.html</code>。</div>';
+  host.innerHTML=arts.length?arts.map((a,i)=>{
+    const isHtml=isHTMLArtifactContract(a);
+    return `<article class="as-artifact" data-artifact-row="${i}"><div class="as-artifact-head"><span class="as-file-icon">📄</span><input data-ak="name" value="${escapeHTML(a.name||'')}" placeholder="给文件起个名字，例如 根因报告 或 交互原型"><button type="button" data-remove-artifact="${i}" title="删除">×</button></div><label>写到哪个文件</label><input data-ak="path" type="text" value="${escapeHTML(a.path||'')}" placeholder="fix-plan.md 或 prototype.html"><div class="as-artifact-foot">${artifactMediaTypeSelectHTML(a.mediaType)}<label><input type="checkbox" data-ak="required" ${a.required?'checked':''}> 必须交</label><label data-inline-expand-wrap ${isHtml?'':'hidden'}><input type="checkbox" data-ak="inlineExpand" ${isHtml&&a.inlineExpand?'checked':''}> 审批默认展开</label></div></article>`;
+  }).join(''):'<div class="as-empty">还没有要交的文件。一般至少加一份结论，比如 <code>fix-plan.md</code> 或 <code>prototype.html</code>。</div>';
   host.insertAdjacentHTML('beforeend','<button type="button" class="as-add" id="agentAddArtifact">+ 添加要交的文件</button>');
   const touch=()=>renderAgentSummary();
   host.querySelectorAll('[data-artifact-row]').forEach(row=>row.querySelectorAll('[data-ak]').forEach(el=>el.oninput=el.onchange=()=>{
     const art=d.artifactOutputs[Number(row.dataset.artifactRow)];
-    const value=el.dataset.ak==='required'?el.checked:el.value;
+    const value=(el.dataset.ak==='required'||el.dataset.ak==='inlineExpand')?el.checked:el.value;
     art[el.dataset.ak]=value;
     if(el.dataset.ak==='path'){
       const inferred=inferArtifactOutputMediaType(value, art.mediaType);
@@ -1164,6 +1188,7 @@ function renderAgentArtifactEditors(d){
         if(sel)sel.value=inferred;
       }
     }
+    if(el.dataset.ak==='path'||el.dataset.ak==='mediaType')syncArtifactInlineExpandControl(row, art);
     touch();dirty();
   }));
   host.querySelectorAll('[data-remove-artifact]').forEach(el=>el.onclick=()=>{d.artifactOutputs.splice(Number(el.dataset.removeArtifact),1);renderAgentGovernance(d);touch();dirty()});

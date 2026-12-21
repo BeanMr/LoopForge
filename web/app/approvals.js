@@ -63,6 +63,27 @@ function approvalWaitReason(run,nodeId){
   if(instructions)en+=` Approval requirements: ${instructions}`;
   return lfT(zh,en);
 }
+function approvalArtifactContractFor(run, artifact) {
+  const nodes = run?.workflowSnapshot?.nodes || [];
+  const producer = nodes.find(step => step.id === artifact?.nodeId);
+  const contracts = [...(producer?.artifactOutputs || [])];
+  const agentId = producer?.agentId;
+  if (agentId && typeof state !== 'undefined' && Array.isArray(state?.data?.agents)) {
+    const agent = state.data.agents.find(item => item.id === agentId);
+    if (agent?.artifactOutputs?.length) contracts.push(...agent.artifactOutputs);
+  }
+  const artPath = String(artifact?.path || '').trim().replace(/^\.\//, '');
+  const artName = String(artifact?.name || '').trim();
+  return contracts.find(contract => {
+    const cPath = String(contract?.path || '').trim().replace(/^\.\//, '');
+    const cName = String(contract?.name || '').trim();
+    return (artPath && cPath && cPath === artPath) || (artName && cName && cName === artName);
+  }) || null;
+}
+function approvalHTMLAutoExpand(run, artifact) {
+  if (artifact?.inlineExpand) return true;
+  return Boolean(approvalArtifactContractFor(run, artifact)?.inlineExpand);
+}
 function approvalArtifactLinksHTML(run,node) {
   if (!node?.id || !run?.artifacts?.length) return '';
   const snapshot = run.workflowSnapshot || {};
@@ -90,14 +111,21 @@ function approvalArtifactLinksHTML(run,node) {
   });
   if (!links.length) return '';
   const isHtml = artifact => typeof isHTMLArtifact === 'function' && isHTMLArtifact(artifact);
-  const htmlLinks = links.filter(isHtml);
+  const htmlLinks = links
+    .filter(isHtml)
+    .sort((a, b) => Number(approvalHTMLAutoExpand(run, b)) - Number(approvalHTMLAutoExpand(run, a)));
   const inlineProtos = htmlLinks.slice(0, 3).map(artifact => {
     const previewUrl = `/api/runs/${encodeURIComponent(run.id)}/artifacts/${encodeURIComponent(artifact.id)}`;
-    return `<details class="approval-proto-details" data-approval-proto-url="${escapeHTML(previewUrl)}" data-approval-proto-title="${escapeHTML(artifactDeliveryName(artifact)||artifact.path||'HTML 原型预览')}">
+    const autoOpen = approvalHTMLAutoExpand(run, artifact);
+    const openAttr = autoOpen ? ' open' : '';
+    const extraClass = autoOpen ? ' is-inline-expanded' : '';
+    const pillText = autoOpen ? lfT('决策视图', 'Decision view') : lfT('HTML 原型', 'HTML prototype');
+    const hintText = autoOpen ? lfT('收起预览', 'Collapse preview') : lfT('展开交互预览', 'Expand interactive preview');
+    return `<details class="approval-proto-details${extraClass}"${openAttr} data-approval-proto-url="${escapeHTML(previewUrl)}" data-approval-proto-title="${escapeHTML(artifactDeliveryName(artifact)||artifact.path||lfT('HTML 原型预览', 'HTML prototype preview'))}">
       <summary>
-        <span class="req-asset-kind-pill" data-kind="html">HTML 原型</span>
+        <span class="req-asset-kind-pill" data-kind="html" data-i18n-data>${escapeHTML(pillText)}</span>
         <span>${escapeHTML(artifactDeliveryName(artifact))}</span>
-        <span class="approval-proto-hint">展开交互预览</span>
+        <span class="approval-proto-hint" data-i18n-data>${escapeHTML(hintText)}</span>
       </summary>
       <div class="approval-proto-body"></div>
     </details>`;
@@ -129,19 +157,21 @@ function bindReviewArtifactActions(root,run) {
     };
   });
   root.querySelectorAll('.approval-proto-details').forEach(details => {
-    details.addEventListener('toggle', () => {
+    const syncProtoDetails = () => {
       const hint = details.querySelector('.approval-proto-hint');
-      if (hint) hint.textContent = details.open ? '收起预览' : '展开交互预览';
+      if (hint) hint.textContent = details.open ? lfT('收起预览', 'Collapse preview') : lfT('展开交互预览', 'Expand interactive preview');
       if (!details.open) return;
       const body = details.querySelector('.approval-proto-body');
       if (!body || body.querySelector('iframe')) return;
       const frame = document.createElement('iframe');
-      frame.title = details.dataset.approvalProtoTitle || 'HTML 原型预览';
+      frame.title = details.dataset.approvalProtoTitle || lfT('HTML 原型预览', 'HTML prototype preview');
       frame.setAttribute('sandbox', 'allow-scripts allow-forms');
       frame.setAttribute('referrerpolicy', 'no-referrer');
       frame.src = details.dataset.approvalProtoUrl || '';
       body.appendChild(frame);
-    });
+    };
+    details.addEventListener('toggle', syncProtoDetails);
+    if (details.open) syncProtoDetails();
   });
 }
 function humanGateSectionsHTML(nr){

@@ -132,6 +132,9 @@ type ArtifactContract struct {
 	Path      string `json:"path"`
 	MediaType string `json:"mediaType,omitempty"`
 	Required  bool   `json:"required"`
+	// InlineExpand requests that HTML artifacts render expanded by default on
+	// approval cards instead of starting collapsed behind a toggle.
+	InlineExpand bool `json:"inlineExpand,omitempty"`
 }
 
 type WorkflowEdge struct {

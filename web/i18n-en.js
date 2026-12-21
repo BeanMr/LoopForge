@@ -5515,6 +5515,7 @@ Object.assign(window.LF_I18N_EN, {
   "附件、图片与 HTML 原型": "Attachments, images and HTML prototypes",
   "上传附件 / 图片": "Upload attachment / image",
   "添加 HTML 原型": "Add HTML prototype",
+  "审批默认展开": "Auto-expand on approval",
   "需求附件": "Requirement attachments"
 });
 // Product labels added after v0.4.4. translate() still uses them on product chrome.
